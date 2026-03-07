@@ -1,0 +1,173 @@
+/* Git Sync 插件样式 */
+
+.git-sync-status {
+	font-size: 0.9em;
+}
+
+.git-sync-status p {
+	margin: 5px 0;
+}
+
+.git-sync-warning {
+	color: var(--text-warning);
+}
+
+.git-sync-error {
+	color: var(--text-error);
+}
+
+.git-sync-stats {
+	color: var(--text-muted);
+	font-size: 0.85em;
+}
+
+/* 设置页面样式 */
+.setting-item-heading {
+	margin-top: 20px;
+	margin-bottom: 10px;
+	font-weight: 600;
+}
+
+/* 模态框按钮样式 */
+.modal-content button {
+	padding: 8px 16px;
+	border-radius: 4px;
+	cursor: pointer;
+	transition: background-color 0.2s;
+}
+
+.modal-content button:hover {
+	filter: brightness(1.1);
+}
+
+/* 状态栏图标样式 */
+.status-bar-item {
+	cursor: pointer;
+}
+
+.status-bar-item:hover {
+	opacity: 0.8;
+}
+
+/* 身份验证设置样式 */
+.auth-recommendation {
+	border-left: 3px solid var(--interactive-accent);
+}
+
+.auth-recommendation-text {
+	margin: 0;
+	font-weight: 500;
+}
+
+.credential-status-ok {
+	color: var(--text-success);
+	margin: 0;
+}
+
+.credential-status-warning {
+	color: var(--text-warning);
+	margin: 0;
+}
+
+.ssh-guide {
+	border-left: 3px solid var(--interactive-accent);
+}
+
+.ssh-guide h4 {
+	margin-top: 0;
+}
+
+.ssh-guide pre {
+	background-color: var(--background-primary);
+	padding: 8px;
+	border-radius: 4px;
+	overflow-x: auto;
+}
+
+.ssh-guide code {
+	font-family: var(--font-monospace);
+	font-size: 0.85em;
+}
+
+/* 侧边栏图标样式 - 更醒目 */
+.sidebar-action-item[aria-label="Git Sync"] svg {
+	width: 24px !important;
+	height: 24px !important;
+	stroke-width: 2.5px;
+}
+
+/* 侧边栏 Git Sync 图标悬停效果 */
+.sidebar-action-item[aria-label="Git Sync"]:hover svg {
+	color: var(--interactive-accent);
+	transform: scale(1.1);
+	transition: all 0.2s ease;
+}
+
+/* 状态栏 Git Sync 样式 - 纯文本字符风格 */
+.git-sync-status-bar {
+	display: inline;
+	font-family: var(--font-monospace);
+	font-size: 12px;
+	white-space: nowrap;
+}
+
+/* Git终端风格进度显示 */
+.git-sync-main-progress {
+	color: var(--text-normal);
+}
+
+.git-sync-separator {
+	color: var(--text-muted);
+}
+
+.git-sync-data-info {
+	color: var(--text-normal);
+}
+
+.git-sync-speed-info {
+	color: var(--text-muted);
+}
+
+/* 非进度状态 */
+.git-sync-icon {
+	font-size: 14px;
+}
+
+.git-sync-text {
+	font-size: 12px;
+	font-family: var(--font-monospace);
+	color: var(--text-muted);
+}
+
+/* 连接测试结果显示 */
+.connection-test-result {
+	margin-top: 10px;
+	padding: 10px;
+	border-radius: 5px;
+	font-size: 0.9em;
+}
+
+.connection-test-success {
+	background-color: rgba(var(--background-modifier-success-rgb), 0.2);
+	border-left: 3px solid var(--background-modifier-success);
+}
+
+.connection-test-failed {
+	background-color: rgba(var(--background-modifier-error-rgb), 0.2);
+	border-left: 3px solid var(--background-modifier-error);
+}
+
+.connection-test-loading {
+	background-color: var(--background-modifier-form-field);
+	border-left: 3px solid var(--interactive-accent);
+}
+
+.connection-test-result h4 {
+	margin: 0 0 8px 0;
+	font-size: 1em;
+}
+
+.connection-test-result p {
+	margin: 4px 0;
+	font-size: 0.85em;
+}

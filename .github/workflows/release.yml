@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build plugin
+        run: npm run build
+
+      - name: Get version from tag
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+
+      - name: Verify dist files exist
+        run: |
+          ls -la dist/
+          if [ ! -f dist/main.js ]; then
+            echo "❌ dist/main.js not found"
+            exit 1
+          fi
+          if [ ! -f dist/styles.css ]; then
+            echo "❌ dist/styles.css not found"
+            exit 1
+          fi
+          if [ ! -f dist/manifest.json ]; then
+            echo "❌ dist/manifest.json not found"
+            exit 1
+          fi
+          echo "✅ All required files exist"
+
+      - name: Create release notes
+        id: release_notes
+        run: |
+          if [ -f CHANGELOG.md ]; then
+            VERSION=${{ steps.get_version.outputs.VERSION }}
+            NOTES=$(sed -n "/^## \[$VERSION\]/,/^## \[/p" CHANGELOG.md | sed '1d;$d' | sed '1{/^$/d}')
+            if [ -z "$NOTES" ]; then
+              NOTES="Release $VERSION"
+            fi
+          else
+            NOTES="Release ${{ steps.get_version.outputs.VERSION }}"
+          fi
+          echo "NOTES<<EOF" >> $GITHUB_OUTPUT
+          echo "$NOTES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Create ZIP archive
+        run: |
+          cd dist
+          zip -r ../git-sync.zip main.js styles.css manifest.json
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          name: Git Sync ${{ steps.get_version.outputs.VERSION }}
+          body: ${{ steps.release_notes.outputs.NOTES }}
+          files: |
+            dist/main.js
+            dist/styles.css
+            dist/manifest.json
+            git-sync.zip
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
