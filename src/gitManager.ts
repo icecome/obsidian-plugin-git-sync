@@ -13,6 +13,42 @@ export class GitManager {
 	}
 
 	/**
+	 * 检查 Git 是否已安装
+	 */
+	async isGitInstalled(): Promise<{ installed: boolean; version: string; message: string }> {
+		try {
+			const { stdout } = await SafeExec.execGit(['--version'], this.vaultPath, 10000);
+			const versionMatch = stdout.match(/git version (\d+\.\d+\.\d+)/i);
+			const version = versionMatch ? versionMatch[1] : stdout.trim();
+			
+			return {
+				installed: true,
+				version,
+				message: `Git 已安装 (版本 ${version})`
+			};
+		} catch (error: any) {
+			const errorMessage = error.message || '';
+			
+			if (errorMessage.includes('not found') || 
+				errorMessage.includes('not recognized') ||
+				errorMessage.includes('ENOENT') ||
+				errorMessage.includes('spawn git ENOENT')) {
+				return {
+					installed: false,
+					version: '',
+					message: 'Git 未安装。请先安装 Git:\n• Windows: https://git-scm.com/download/win\n• macOS: brew install git\n• Linux: sudo apt install git'
+				};
+			}
+			
+			return {
+				installed: false,
+				version: '',
+				message: '无法检测 Git 安装状态: ' + errorMessage
+			};
+		}
+	}
+
+	/**
 	 * 检查 vault 是否是 git 仓库
 	 */
 	async isGitRepository(): Promise<boolean> {
@@ -51,6 +87,82 @@ export class GitManager {
 	}
 
 	/**
+	 * 检查 Git 用户配置
+	 */
+	async checkGitUserConfig(): Promise<{ configured: boolean; name: string; email: string; message: string }> {
+		try {
+			let name = '';
+			let email = '';
+			
+			try {
+				const { stdout } = await SafeExec.execGit(['config', 'user.name'], this.vaultPath);
+				name = stdout.trim();
+			} catch (e) {
+				// 未配置
+			}
+			
+			try {
+				const { stdout } = await SafeExec.execGit(['config', 'user.email'], this.vaultPath);
+				email = stdout.trim();
+			} catch (e) {
+				// 未配置
+			}
+			
+			if (name && email) {
+				return {
+					configured: true,
+					name,
+					email,
+					message: `Git 用户已配置: ${name} <${email}>`
+				};
+			}
+			
+			return {
+				configured: false,
+				name,
+				email,
+				message: `未配置 Git 用户信息。请在下方输入您的名字和邮箱。`
+			};
+		} catch (error: any) {
+			return {
+				configured: false,
+				name: '',
+				email: '',
+				message: '检查 Git 配置失败: ' + (error.message || '未知错误')
+			};
+		}
+	}
+
+	/**
+	 * 设置 Git 用户信息
+	 * @param name 用户名
+	 * @param email 邮箱
+	 * @param global 是否设置为全局配置
+	 */
+	async setGitUserConfig(name: string, email: string, global: boolean = true): Promise<void> {
+		if (!name || name.trim() === '') {
+			throw new Error('用户名不能为空');
+		}
+		if (!email || email.trim() === '') {
+			throw new Error('邮箱不能为空');
+		}
+		
+		const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+		if (!emailPattern.test(email)) {
+			throw new Error('邮箱格式不正确');
+		}
+		
+		const scope = global ? '--global' : '--local';
+		
+		try {
+			await SafeExec.execGit(['config', scope, 'user.name', name], this.vaultPath);
+			await SafeExec.execGit(['config', scope, 'user.email', email], this.vaultPath);
+		} catch (error: any) {
+			throw new Error('设置 Git 用户信息失败: ' + (error.message || '未知错误'));
+		}
+	}
+
+	/**
 	 * 获取未提交更改的统计
 	 * Git status --porcelain 格式说明:
 	 * XY PATH
@@ -62,16 +174,19 @@ export class GitManager {
 	 */
 	async getChangeStats(): Promise<{ added: number; modified: number; deleted: number }> {
 		try {
-			const { stdout } = await SafeExec.execGit(['status', '--porcelain'], this.vaultPath);
-			const lines = stdout.trim().split('\n').filter((line: string) => line.length > 0);
+			// 使用 -z 参数避免编码问题
+			const { stdout } = await SafeExec.execGit(['status', '--porcelain', '-z'], this.vaultPath);
+			const entries = stdout.split('\0');
 			
 			let added = 0;
 			let modified = 0;
 			let deleted = 0;
 
-			for (const line of lines) {
-				const indexStatus = line.charAt(0);
-				const workTreeStatus = line.charAt(1);
+			for (const entry of entries) {
+				if (!entry || entry.length < 2) continue;
+				
+				const indexStatus = entry.charAt(0);
+				const workTreeStatus = entry.charAt(1);
 				
 				if (indexStatus === '?' && workTreeStatus === '?') {
 					added++;
@@ -100,9 +215,19 @@ export class GitManager {
 	async addAll(): Promise<void> {
 		try {
 			await SafeExec.execGit(['add', '-A'], this.vaultPath);
-		} catch (error) {
+		} catch (error: any) {
 			console.error('Git add error:', error);
-			throw new Error('添加文件到暂存区失败');
+			const errorMsg = error.stderr || error.message || '';
+			
+			if (errorMsg.includes('Permission denied') || errorMsg.includes('permission')) {
+				throw new Error('文件权限不足，请检查文件是否被其他程序占用');
+			}
+			
+			if (errorMsg.includes('not a git repository')) {
+				throw new Error('当前目录不是 Git 仓库，请先初始化');
+			}
+			
+			throw new Error('添加文件到暂存区失败: ' + errorMsg);
 		}
 	}
 
@@ -117,9 +242,26 @@ export class GitManager {
 
 		try {
 			await SafeExec.execGit(['commit', '-m', message], this.vaultPath);
-		} catch (error) {
+		} catch (error: any) {
 			console.error('Git commit error:', error);
-			throw new Error('提交更改失败');
+			const errorMessage = error.stderr || error.message || '';
+			
+			if (errorMessage.includes('Author identity unknown') || 
+				errorMessage.includes('Please tell me who you are') ||
+				errorMessage.includes('user.name') || 
+				errorMessage.includes('user.email')) {
+				throw new Error('未配置 Git 用户信息。请在终端运行:\ngit config --global user.name "你的名字"\ngit config --global user.email "你的邮箱"');
+			}
+			
+			if (errorMessage.includes('nothing to commit')) {
+				throw new Error('没有更改需要提交');
+			}
+			
+			if (errorMessage.includes('pre-commit') || errorMessage.includes('hook')) {
+				throw new Error('Git hook 执行失败: ' + errorMessage);
+			}
+			
+			throw new Error('提交失败: ' + errorMessage);
 		}
 	}
 
@@ -165,9 +307,43 @@ export class GitManager {
 			);
 		} catch (error: any) {
 			console.error('Git pull error:', error);
-			// 提取详细的错误信息（已脱敏）
-			const errorMessage = error.stderr || error.message || '';
-			throw new Error(`拉取失败: ${errorMessage}`);
+			const errorMsg = error.stderr || error.message || '';
+			
+			// 认证失败
+			if (errorMsg.includes('Permission denied') || 
+				errorMsg.includes('Authentication failed') ||
+				errorMsg.includes('403')) {
+				throw new Error('认证失败，请检查 SSH 密钥或 HTTPS 凭据配置');
+			}
+			
+			// 远程仓库不存在
+			if (errorMsg.includes('repository not found') ||
+				errorMsg.includes('does not exist') ||
+				errorMsg.includes('404')) {
+				throw new Error('远程仓库不存在，请检查仓库 URL');
+			}
+			
+			// 网络问题
+			if (errorMsg.includes('Could not resolve host') ||
+				errorMsg.includes('Network is unreachable') ||
+				errorMsg.includes('Connection refused') ||
+				errorMsg.includes('timed out')) {
+				throw new Error('网络连接失败，请检查网络设置');
+			}
+			
+			// 本地有未提交的更改
+			if (errorMsg.includes('local changes would be overwritten') ||
+				errorMsg.includes('Please commit your changes')) {
+				throw new Error('本地有未提交的更改，请先提交或暂存');
+			}
+			
+			// 合并冲突
+			if (errorMsg.includes('CONFLICT') || 
+				errorMsg.includes('Merge conflict')) {
+				throw new Error('合并冲突，请解决冲突后继续');
+			}
+			
+			throw new Error('拉取失败: ' + errorMsg);
 		}
 	}
 
@@ -233,9 +409,45 @@ export class GitManager {
 				this.vaultPath,
 				600000
 			);
-		} catch (error) {
+		} catch (error: any) {
 			console.error('Git push error:', error);
-			throw new Error('推送到远程仓库失败');
+			const errorMsg = error.stderr || error.message || '';
+			
+			// 认证失败
+			if (errorMsg.includes('Permission denied') || 
+				errorMsg.includes('Authentication failed') ||
+				errorMsg.includes('403')) {
+				throw new Error('认证失败，请检查 SSH 密钥或 HTTPS 凭据配置');
+			}
+			
+			// 远程仓库不存在
+			if (errorMsg.includes('repository not found') ||
+				errorMsg.includes('does not exist') ||
+				errorMsg.includes('404')) {
+				throw new Error('远程仓库不存在，请检查仓库 URL');
+			}
+			
+			// 网络问题
+			if (errorMsg.includes('Could not resolve host') ||
+				errorMsg.includes('Network is unreachable') ||
+				errorMsg.includes('Connection refused') ||
+				errorMsg.includes('timed out')) {
+				throw new Error('网络连接失败，请检查网络设置');
+			}
+			
+			// 远程有新提交，需要先拉取
+			if (errorMsg.includes('Updates were rejected') ||
+				errorMsg.includes('non-fast-forward') ||
+				errorMsg.includes('fetch first')) {
+				throw new Error('远程仓库有新提交，请先拉取最新更改');
+			}
+			
+			// detached HEAD 状态
+			if (errorMsg.includes('detached HEAD')) {
+				throw new Error('当前处于 detached HEAD 状态，请先切换到有效分支');
+			}
+			
+			throw new Error('推送失败: ' + errorMsg);
 		}
 	}
 
@@ -369,31 +581,51 @@ export class GitManager {
 	 */
 	async getPendingChanges(): Promise<Array<{ status: string; file: string; statusText: string }>> {
 		try {
-			const { stdout } = await SafeExec.execGit(['status', '--porcelain'], this.vaultPath);
-			const lines = stdout.trim().split('\n').filter((line: string) => line.length > 0);
+			// 使用 -z 参数获取 null 分隔的输出，避免编码问题
+			const { stdout } = await SafeExec.execGit(['status', '--porcelain', '-z'], this.vaultPath);
 			
 			const statusMap: { [key: string]: string } = {
-				'A ': '新增',
-				' M': '修改',
-				'M ': '已暂存',
-				'D ': '删除',
-				' D': '删除',
-				'??': '未跟踪',
-				'R ': '重命名',
-				'C ': '复制'
+				'A': '新增',
+				'M': '修改',
+				'D': '删除',
+				'?': '未跟踪',
+				'R': '重命名',
+				'C': '复制'
 			};
 			
-			return lines.map((line: string) => {
-				const statusCode = line.substring(0, 2);
-				const file = line.substring(3).trim();
-				const statusText = statusMap[statusCode] || '更改';
+			const results: Array<{ status: string; file: string; statusText: string }> = [];
+			const entries = stdout.split('\0');
+			
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i];
+				if (!entry || entry.length < 3) continue;
 				
-				return {
+				// git status --porcelain -z 格式: XY FILENAME
+				// XY 是 2 字符状态码，后面可能有空格
+				const statusCode = entry.substring(0, 2);
+				let file = entry.substring(2).trimStart();
+				
+				// 处理重命名情况，下一个 entry 是新文件名
+				if (statusCode.startsWith('R') && i + 1 < entries.length) {
+					// 重命名格式: R  old\0new，下一个 entry 是新文件名
+					const nextEntry = entries[++i];
+					if (nextEntry && nextEntry.length > 0) {
+						file = nextEntry;
+					}
+				}
+				
+				// 获取状态文本
+				const statusKey = statusCode.trim().charAt(0);
+				const statusText = statusMap[statusKey] || '更改';
+				
+				results.push({
 					status: statusCode,
 					file: file,
 					statusText: statusText
-				};
-			});
+				});
+			}
+			
+			return results;
 		} catch (error) {
 			return [];
 		}
@@ -405,13 +637,39 @@ export class GitManager {
 	async addFiles(files: string[]): Promise<void> {
 		if (files.length === 0) return;
 		
-		try {
-			for (const file of files) {
-				await SafeExec.execGit(['add', file], this.vaultPath);
+		const failedFiles: string[] = [];
+		const errors: string[] = [];
+		
+		for (const file of files) {
+			try {
+				await SafeExec.execGit(['add', '--', file], this.vaultPath);
+			} catch (error: any) {
+				console.error(`Git add file error (${file}):`, error);
+				failedFiles.push(file);
+				const errorMsg = error.stderr || error.message || '';
+				if (errorMsg && !errors.includes(errorMsg)) {
+					errors.push(errorMsg);
+				}
 			}
-		} catch (error) {
-			console.error('Git add files error:', error);
-			throw new Error('添加文件到暂存区失败');
+		}
+		
+		if (failedFiles.length > 0) {
+			const errorMsg = errors.length > 0 ? errors[0] : '未知错误';
+			
+			if (errorMsg.includes('Permission denied') || errorMsg.includes('permission')) {
+				throw new Error(`文件权限不足，无法添加: ${failedFiles[0]}\n请检查文件是否被其他程序占用`);
+			}
+			
+			if (errorMsg.includes('not a git repository')) {
+				throw new Error('当前目录不是 Git 仓库，请先初始化');
+			}
+			
+			if (errorMsg.includes('did not match any files')) {
+				const fileList = failedFiles.slice(0, 5).map(f => `"${f}"`).join(', ');
+				throw new Error(`以下文件不存在或已被删除:\n${fileList}${failedFiles.length > 5 ? `\n... 还有 ${failedFiles.length - 5} 个文件` : ''}\n请刷新后重试`);
+			}
+			
+			throw new Error(`添加文件失败 (${failedFiles.length} 个):\n${errorMsg}\n失败文件: ${failedFiles.slice(0, 3).join(', ')}`);
 		}
 	}
 
@@ -473,6 +731,224 @@ export class GitManager {
 			currentBranch,
 			hasChanges,
 			remoteUrl
+		};
+	}
+
+	/**
+	 * 检测是否存在合并冲突
+	 */
+	async hasConflicts(): Promise<boolean> {
+		try {
+			// 使用 -z 参数避免编码问题
+			const { stdout } = await SafeExec.execGit(['status', '--porcelain', '-z'], this.vaultPath);
+			const entries = stdout.split('\0');
+			
+			for (const entry of entries) {
+				if (!entry || entry.length < 2) continue;
+				
+				const statusCode = entry.substring(0, 2);
+				
+				// UU = 双方修改, AA = 双方添加, DD = 双方删除
+				// AU/UA/DU/UD = 各种冲突组合
+				if (statusCode.includes('U') || 
+					statusCode === 'AA' || 
+					statusCode === 'DD') {
+					return true;
+				}
+			}
+			return false;
+		} catch (error) {
+			console.error('Git conflict check error:', error);
+			return false;
+		}
+	}
+
+	/**
+	 * 获取冲突文件列表
+	 */
+	async getConflictedFiles(): Promise<Array<{ file: string; status: string }>> {
+		try {
+			// 使用 -z 参数获取 null 分隔的输出，避免编码问题
+			const { stdout } = await SafeExec.execGit(['status', '--porcelain', '-z'], this.vaultPath);
+			const entries = stdout.split('\0');
+			const conflictedFiles: Array<{ file: string; status: string }> = [];
+			
+			const conflictStatusMap: { [key: string]: string } = {
+				'UU': '双方修改',
+				'AA': '双方添加',
+				'DD': '双方删除',
+				'AU': '本地添加/远程修改',
+				'UA': '本地修改/远程添加',
+				'DU': '本地删除/远程修改',
+				'UD': '本地修改/远程删除'
+			};
+			
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i];
+				if (!entry || entry.length < 3) continue;
+				
+				const statusCode = entry.substring(0, 2);
+				let file = entry.substring(2).trimStart();
+				
+				// 检查是否是冲突状态
+				if (statusCode.includes('U') || 
+					statusCode === 'AA' || 
+					statusCode === 'DD') {
+					conflictedFiles.push({
+						file: file,
+						status: conflictStatusMap[statusCode] || '冲突'
+					});
+				}
+			}
+			
+			return conflictedFiles;
+		} catch (error) {
+			console.error('Git get conflicted files error:', error);
+			return [];
+		}
+	}
+
+	/**
+	 * 中止当前合并操作
+	 */
+	async abortMerge(): Promise<void> {
+		try {
+			await SafeExec.execGit(['merge', '--abort'], this.vaultPath);
+		} catch (error) {
+			console.error('Git abort merge error:', error);
+			throw new Error('中止合并失败');
+		}
+	}
+
+	/**
+	 * 解决单个文件的冲突
+	 * @param file 文件路径
+	 * @param resolution 解决策略: 'ours' (使用本地版本), 'theirs' (使用远程版本), 'manual' (标记为已手动解决)
+	 */
+	async resolveConflict(file: string, resolution: 'ours' | 'theirs' | 'manual'): Promise<void> {
+		try {
+			if (resolution === 'ours') {
+				await SafeExec.execGit(['checkout', '--ours', file], this.vaultPath);
+				await SafeExec.execGit(['add', file], this.vaultPath);
+			} else if (resolution === 'theirs') {
+				await SafeExec.execGit(['checkout', '--theirs', file], this.vaultPath);
+				await SafeExec.execGit(['add', file], this.vaultPath);
+			} else {
+				await SafeExec.execGit(['add', file], this.vaultPath);
+			}
+		} catch (error) {
+			console.error('Git resolve conflict error:', error);
+			throw new Error(`解决冲突失败: ${file}`);
+		}
+	}
+
+	/**
+	 * 完成合并提交
+	 */
+	async completeMerge(message?: string): Promise<void> {
+		try {
+			const commitMessage = message || `Merge: 解决冲突 ${new Date().toLocaleString()}`;
+			await SafeExec.execGit(['commit', '-m', commitMessage], this.vaultPath);
+		} catch (error) {
+			console.error('Git complete merge error:', error);
+			throw new Error('完成合并提交失败');
+		}
+	}
+
+	/**
+	 * 检查是否处于合并状态
+	 */
+	async isInMergeState(): Promise<boolean> {
+		try {
+			const mergeHeadPath = path.join(this.gitPath, 'MERGE_HEAD');
+			return fs.existsSync(mergeHeadPath);
+		} catch (error) {
+			return false;
+		}
+	}
+
+	/**
+	 * 检查是否处于 rebase 状态
+	 */
+	async isInRebaseState(): Promise<boolean> {
+		try {
+			const rebaseMergePath = path.join(this.gitPath, 'rebase-merge');
+			const rebaseApplyPath = path.join(this.gitPath, 'rebase-apply');
+			return fs.existsSync(rebaseMergePath) || fs.existsSync(rebaseApplyPath);
+		} catch (error) {
+			return false;
+		}
+	}
+
+	/**
+	 * 检查是否处于 cherry-pick 状态
+	 */
+	async isInCherryPickState(): Promise<boolean> {
+		try {
+			const cherryPickPath = path.join(this.gitPath, 'CHERRY_PICK_HEAD');
+			return fs.existsSync(cherryPickPath);
+		} catch (error) {
+			return false;
+		}
+	}
+
+	/**
+	 * 检查是否处于 detached HEAD 状态
+	 */
+	async isDetachedHead(): Promise<boolean> {
+		try {
+			const { stdout } = await SafeExec.execGit(['symbolic-ref', '-q', 'HEAD'], this.vaultPath);
+			return false;
+		} catch (error) {
+			return true;
+		}
+	}
+
+	/**
+	 * 获取 Git 仓库的特殊状态
+	 * 返回所有需要用户注意的特殊状态
+	 */
+	async getGitSpecialState(): Promise<{
+		isMerge: boolean;
+		isRebase: boolean;
+		isCherryPick: boolean;
+		isDetached: boolean;
+		hasConflicts: boolean;
+		message: string;
+	}> {
+		const [isMerge, isRebase, isCherryPick, isDetached, hasConflicts] = await Promise.all([
+			this.isInMergeState(),
+			this.isInRebaseState(),
+			this.isInCherryPickState(),
+			this.isDetachedHead(),
+			this.hasConflicts()
+		]);
+
+		const messages: string[] = [];
+		
+		if (isDetached) {
+			messages.push('当前处于 detached HEAD 状态');
+		}
+		if (isRebase) {
+			messages.push('正在进行 rebase 操作');
+		}
+		if (isMerge) {
+			messages.push('正在进行合并操作');
+		}
+		if (isCherryPick) {
+			messages.push('正在进行 cherry-pick 操作');
+		}
+		if (hasConflicts) {
+			messages.push('存在未解决的冲突');
+		}
+
+		return {
+			isMerge,
+			isRebase,
+			isCherryPick,
+			isDetached,
+			hasConflicts,
+			message: messages.join('；')
 		};
 	}
 }

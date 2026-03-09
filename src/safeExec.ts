@@ -103,6 +103,7 @@ export class SafeExec {
 
 	/**
 	 * 脱敏错误信息
+	 * 只脱敏敏感信息，保留有用的文件路径信息
 	 */
 	static sanitizeErrorMessage(message: string): string {
 		if (!message) {
@@ -110,16 +111,18 @@ export class SafeExec {
 		}
 		
 		return message
-			// 移除绝对路径
-			.replace(/\/[^\s:]+/g, '[PATH]')
+			// 移除 Windows 绝对路径 (如 C:\Users\xxx\)
+			.replace(/[A-Za-z]:\\[^\s:]+\\/g, '[PATH]\\')
+			// 移除 Unix 绝对路径中的用户目录 (如 /home/username/ 或 /Users/username/)
+			.replace(/\/(home|Users)\/[^\/\s]+\//g, '/[USER]/')
 			// 移除 Token
 			.replace(/token[\s:=]+[^\s]+/gi, 'token [REDACTED]')
 			// 移除密码
 			.replace(/password[\s:=]+[^\s]+/gi, 'password [REDACTED]')
 			// 移除密钥
-			.replace(/key[\s:=]+[^\s]+/gi, 'key [REDACTED]')
+			.replace(/private[_-]?key[\s:=]+[^\s]+/gi, 'private_key [REDACTED]')
 			// 移除 URL 中的凭据
-			.replace(/(https?:\/\/)[^@]+@/g, '$1[CREDENTIALS]@');
+			.replace(/(https?:\/\/)[^@\s]+@/g, '$1[CREDENTIALS]@');
 	}
 
 	/**

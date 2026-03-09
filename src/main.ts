@@ -129,7 +129,36 @@ export default class GitSyncPlugin extends Plugin {
 			this.startAutoSync();
 		}
 
+		// 检测是否有未解决的合并冲突
+		this.checkPendingConflicts();
+
 		console.log('Git Sync 插件已加载');
+	}
+
+	/**
+	 * 检测是否有未解决的合并冲突
+	 */
+	async checkPendingConflicts(): Promise<void> {
+		try {
+			const isRepo = await this.gitManager.isGitRepository();
+			if (!isRepo) return;
+
+			const isInMerge = await this.gitManager.isInMergeState();
+			if (!isInMerge) return;
+
+			const hasConflicts = await this.gitManager.hasConflicts();
+			if (hasConflicts) {
+				const conflictedFiles = await this.gitManager.getConflictedFiles();
+				if (conflictedFiles.length > 0) {
+					new Notice(`⚠️ 检测到 ${conflictedFiles.length} 个未解决的冲突文件`, 8000);
+					setTimeout(() => {
+						this.handleMergeConflicts();
+					}, 1000);
+				}
+			}
+		} catch (error) {
+			console.error('Check pending conflicts error:', error);
+		}
 	}
 
 	onunload() {
@@ -301,11 +330,37 @@ export default class GitSyncPlugin extends Plugin {
 			this.logAudit('sync', 'success', 'started');
 
 			try {
+				// 首先检查 Git 是否安装
+				const gitStatus = await this.gitManager.isGitInstalled();
+				if (!gitStatus.installed) {
+					new Notice('❌ ' + gitStatus.message, 10000);
+					this.updateStatusBarProgress('error');
+					setTimeout(() => this.updateStatusBar(), 5000);
+					return;
+				}
+
 				const isRepo = await this.gitManager.isGitRepository();
 				if (!isRepo) {
 					new Notice('❌ 请先初始化 Git 仓库');
 					this.updateStatusBarProgress('error');
 					setTimeout(() => this.updateStatusBar(), 3000);
+					return;
+				}
+
+				// 检查 Git 用户配置
+				const gitUserConfig = await this.gitManager.checkGitUserConfig();
+				if (!gitUserConfig.configured) {
+					notice.hide();
+					new GitUserConfigModal(this.app, this).open();
+					return;
+				}
+
+				// 检查 Git 特殊状态（detached HEAD, rebase, cherry-pick 等）
+				const specialState = await this.gitManager.getGitSpecialState();
+				if (specialState.message) {
+					new Notice(`⚠️ ${specialState.message}`, 8000);
+					this.updateStatusBarProgress('warning');
+					setTimeout(() => this.updateStatusBar(), 5000);
 					return;
 				}
 
@@ -330,9 +385,10 @@ export default class GitSyncPlugin extends Plugin {
 									await this.continueSync(notice);
 									resolve(undefined);
 								} catch (error: any) {
-									console.error('Commit error');
+									console.error('Commit error:', error);
 									this.updateStatusBarProgress('error');
-									new Notice('❌ 提交失败，请检查 Git 配置和网络连接');
+									const errorMsg = SafeExec.sanitizeErrorMessage(error.message || '未知错误');
+									new Notice('❌ ' + errorMsg, 8000);
 									setTimeout(() => this.updateStatusBar(), 5000);
 									notice.hide();
 									resolve(undefined);
@@ -350,9 +406,10 @@ export default class GitSyncPlugin extends Plugin {
 					await this.continueSync(notice);
 				}
 			} catch (error: any) {
-				console.error('Sync error');
+				console.error('Sync error:', error);
 				this.updateStatusBarProgress('error');
-				new Notice('❌ 同步失败，请检查 Git 配置和网络连接');
+				const errorMsg = SafeExec.sanitizeErrorMessage(error.message || '同步失败');
+				new Notice('❌ ' + errorMsg, 8000);
 				setTimeout(() => this.updateStatusBar(), 5000);
 				notice.hide();
 			}
@@ -368,8 +425,26 @@ export default class GitSyncPlugin extends Plugin {
 			if (hasRemote) {
 				if (this.settings.pullBeforePush) {
 					this.updateStatusBarProgress('pulling');
-					await this.gitManager.pull(this.settings.gitBranch);
-					new Notice('✅ 已拉取远程更改');
+					try {
+						await this.gitManager.pull(this.settings.gitBranch);
+						
+						const hasConflicts = await this.gitManager.hasConflicts();
+						if (hasConflicts) {
+							notice.hide();
+							await this.handleMergeConflicts();
+							return;
+						}
+						
+						new Notice('✅ 已拉取远程更改');
+					} catch (pullError: any) {
+						const hasConflicts = await this.gitManager.hasConflicts();
+						if (hasConflicts) {
+							notice.hide();
+							await this.handleMergeConflicts();
+							return;
+						}
+						throw pullError;
+					}
 				}
 				
 				this.updateStatusBarProgress('pushing');
@@ -388,17 +463,36 @@ export default class GitSyncPlugin extends Plugin {
 			
 			setTimeout(() => this.updateStatusBar(), 3000);
 		} catch (error: any) {
-			console.error('Sync error');
+			console.error('Sync error:', error);
 			
 			this.logAudit('sync', 'failure');
 			
 			this.updateStatusBarProgress('error');
-			new Notice('❌ 同步失败，请检查 Git 配置和网络连接');
+			const errorMsg = SafeExec.sanitizeErrorMessage(error.message || '同步失败');
+			new Notice('❌ ' + errorMsg, 8000);
 			
 			setTimeout(() => this.updateStatusBar(), 5000);
 		} finally {
 			notice.hide();
 		}
+	}
+
+	/**
+	 * 处理合并冲突
+	 */
+	async handleMergeConflicts(): Promise<void> {
+		const conflictedFiles = await this.gitManager.getConflictedFiles();
+		
+		if (conflictedFiles.length === 0) {
+			new Notice('⚠️ 检测到冲突状态但没有找到冲突文件');
+			this.updateStatusBar();
+			return;
+		}
+
+		this.updateStatusBarProgress('error');
+		new Notice(`⚠️ 发现 ${conflictedFiles.length} 个文件存在冲突，请解决冲突`);
+		
+		new ConflictResolveModal(this.app, this, conflictedFiles).open();
 	}
 
 	/**
@@ -502,22 +596,39 @@ export default class GitSyncPlugin extends Plugin {
 					return;
 				}
 
-				await this.gitManager.pullWithProgress(
-					this.settings.gitBranch,
-					(progress) => {
-						this.updateStatusBarProgress(
-							'pulling',
-							progress.current,
-							progress.total,
-							0,
-							0
-						);
+				try {
+					await this.gitManager.pullWithProgress(
+						this.settings.gitBranch,
+						(progress) => {
+							this.updateStatusBarProgress(
+								'pulling',
+								progress.current,
+								progress.total,
+								0,
+								0
+							);
+						}
+					);
+					
+					const hasConflicts = await this.gitManager.hasConflicts();
+					if (hasConflicts) {
+						notice.hide();
+						await this.handleMergeConflicts();
+						return;
 					}
-				);
-				
-				this.updateStatusBarProgress('success');
-				new Notice('✅ 拉取完成');
-				setTimeout(() => this.updateStatusBar(), 3000);
+					
+					this.updateStatusBarProgress('success');
+					new Notice('✅ 拉取完成');
+					setTimeout(() => this.updateStatusBar(), 3000);
+				} catch (pullError: any) {
+					const hasConflicts = await this.gitManager.hasConflicts();
+					if (hasConflicts) {
+						notice.hide();
+						await this.handleMergeConflicts();
+						return;
+					}
+					throw pullError;
+				}
 			} catch (error: any) {
 				console.error('Pull error');
 				this.updateStatusBarProgress('error');
@@ -577,9 +688,10 @@ export default class GitSyncPlugin extends Plugin {
 				new Notice('✅ 推送完成');
 				setTimeout(() => this.updateStatusBar(), 3000);
 			} catch (error: any) {
-				console.error('Push error');
+				console.error('Push error:', error);
 				this.updateStatusBarProgress('error');
-				new Notice('❌ 推送失败，请检查 Git 配置和网络连接');
+				const errorMsg = SafeExec.sanitizeErrorMessage(error.message || '未知错误');
+				new Notice('❌ ' + errorMsg, 8000);
 				setTimeout(() => this.updateStatusBar(), 5000);
 			} finally {
 				notice.hide();
@@ -760,6 +872,439 @@ class SyncModal extends Modal {
 	}
 
 	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
+/**
+ * 冲突解决模态框 - 显示冲突文件并允许用户选择解决策略
+ */
+class ConflictResolveModal extends Modal {
+	plugin: GitSyncPlugin;
+	conflictedFiles: Array<{ file: string; status: string }>;
+	resolutions: Map<string, 'ours' | 'theirs' | 'manual'> = new Map();
+	private defaultResolution: 'ours' | 'theirs' | 'manual' = 'ours';
+	private keydownHandler: (e: KeyboardEvent) => void;
+
+	constructor(
+		app: App, 
+		plugin: GitSyncPlugin, 
+		conflictedFiles: Array<{ file: string; status: string }>
+	) {
+		super(app);
+		this.plugin = plugin;
+		this.conflictedFiles = conflictedFiles;
+		
+		const savedDefault = localStorage.getItem('git-sync-default-resolution') as 'ours' | 'theirs' | 'manual' | null;
+		if (savedDefault && ['ours', 'theirs', 'manual'].includes(savedDefault)) {
+			this.defaultResolution = savedDefault;
+		}
+		
+		conflictedFiles.forEach(f => this.resolutions.set(f.file, this.defaultResolution));
+		
+		this.keydownHandler = (e: KeyboardEvent) => {
+			if (e.key === 'Enter') {
+				e.preventDefault();
+				e.stopPropagation();
+				this.resolveAllConflicts();
+			} else if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				this.close();
+				new Notice('⚠️ 冲突尚未解决，请尽快处理');
+			}
+		};
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+
+		contentEl.createEl('h2', { text: '⚠️ 合并冲突' });
+		
+		const descEl = contentEl.createEl('p', {
+			text: `检测到 ${this.conflictedFiles.length} 个文件存在冲突。请为每个文件选择解决策略：`,
+			cls: 'setting-item-description'
+		});
+		descEl.style.marginBottom = '15px';
+
+		const legendDiv = contentEl.createDiv('conflict-legend');
+		legendDiv.style.display = 'flex';
+		legendDiv.style.flexWrap = 'wrap';
+		legendDiv.style.gap = '15px';
+		legendDiv.style.marginBottom = '15px';
+		legendDiv.style.padding = '10px';
+		legendDiv.style.backgroundColor = 'var(--background-secondary)';
+		legendDiv.style.borderRadius = '5px';
+		legendDiv.style.fontSize = '0.85em';
+		
+		legendDiv.createEl('span', { text: '🏠 本地版本 = 使用您的更改' });
+		legendDiv.createEl('span', { text: '☁️ 远程版本 = 使用远程更改' });
+		legendDiv.createEl('span', { text: '✏️ 手动解决 = 您已手动编辑文件' });
+
+		const defaultSettingDiv = contentEl.createDiv('default-resolution-setting');
+		defaultSettingDiv.style.display = 'flex';
+		defaultSettingDiv.style.alignItems = 'center';
+		defaultSettingDiv.style.gap = '10px';
+		defaultSettingDiv.style.marginBottom = '15px';
+		defaultSettingDiv.style.padding = '8px 12px';
+		defaultSettingDiv.style.backgroundColor = 'var(--background-modifier-form-field)';
+		defaultSettingDiv.style.borderRadius = '5px';
+		
+		defaultSettingDiv.createEl('span', { text: '默认策略：' });
+		
+		const createDefaultBtn = (value: 'ours' | 'theirs' | 'manual', label: string, icon: string) => {
+			const btn = defaultSettingDiv.createEl('button', { text: `${icon} ${label}` });
+			btn.style.padding = '4px 10px';
+			btn.style.fontSize = '0.85em';
+			btn.style.cursor = 'pointer';
+			btn.style.borderRadius = '3px';
+			btn.style.border = this.defaultResolution === value 
+				? '2px solid var(--interactive-accent)' 
+				: '1px solid var(--background-modifier-border)';
+			btn.style.backgroundColor = this.defaultResolution === value 
+				? 'var(--interactive-accent)' 
+				: 'var(--background-modifier-form-field)';
+			btn.style.color = this.defaultResolution === value 
+				? 'var(--text-on-accent)' 
+				: 'var(--text-normal)';
+			
+			btn.onclick = () => {
+				this.defaultResolution = value;
+				localStorage.setItem('git-sync-default-resolution', value);
+				this.resolutions.clear();
+				this.conflictedFiles.forEach(f => this.resolutions.set(f.file, value));
+				this.onOpen();
+			};
+		};
+		
+		createDefaultBtn('ours', '本地', '🏠');
+		createDefaultBtn('theirs', '远程', '☁️');
+		createDefaultBtn('manual', '手动', '✏️');
+
+		const filesContainer = contentEl.createDiv('conflict-files-container');
+		filesContainer.style.maxHeight = '350px';
+		filesContainer.style.overflow = 'auto';
+		filesContainer.style.border = '1px solid var(--background-modifier-border)';
+		filesContainer.style.borderRadius = '5px';
+		filesContainer.style.padding = '10px';
+		filesContainer.style.marginBottom = '15px';
+
+		this.renderConflictFiles(filesContainer);
+
+		const buttonContainer = contentEl.createDiv('button-container');
+		buttonContainer.style.display = 'flex';
+		buttonContainer.style.gap = '10px';
+		buttonContainer.style.justifyContent = 'space-between';
+
+		const leftButtons = buttonContainer.createDiv();
+		leftButtons.style.display = 'flex';
+		leftButtons.style.gap = '10px';
+
+		const abortBtn = leftButtons.createEl('button', { text: '❌ 中止合并' });
+		abortBtn.onclick = async () => {
+			try {
+				await this.plugin.gitManager.abortMerge();
+				new Notice('✅ 已中止合并，恢复到合并前状态');
+				this.close();
+				this.plugin.updateStatusBar();
+			} catch (error: any) {
+				new Notice('❌ 中止合并失败: ' + SafeExec.sanitizeErrorMessage(error.message));
+			}
+		};
+
+		const rightButtons = buttonContainer.createDiv();
+		rightButtons.style.display = 'flex';
+		rightButtons.style.gap = '10px';
+		rightButtons.style.alignItems = 'center';
+
+		const cancelBtn = rightButtons.createEl('button', { text: '稍后处理 (Esc)' });
+		cancelBtn.onclick = () => {
+			new Notice('⚠️ 冲突尚未解决，请尽快处理');
+			this.close();
+		};
+
+		const resolveBtn = rightButtons.createEl('button', { text: '✅ 解决冲突 (Enter)' });
+		resolveBtn.classList.add('mod-cta');
+		resolveBtn.onclick = async () => {
+			await this.resolveAllConflicts();
+		};
+		
+		document.addEventListener('keydown', this.keydownHandler);
+	}
+
+	renderConflictFiles(container: HTMLElement) {
+		container.empty();
+
+		this.conflictedFiles.forEach((conflict, index) => {
+			const fileRow = container.createDiv('conflict-file-row');
+			fileRow.style.display = 'flex';
+			fileRow.style.alignItems = 'center';
+			fileRow.style.gap = '10px';
+			fileRow.style.padding = '10px';
+			fileRow.style.borderBottom = index < this.conflictedFiles.length - 1 
+				? '1px solid var(--background-modifier-border-hover)' 
+				: 'none';
+
+			const statusSpan = fileRow.createSpan('conflict-status');
+			statusSpan.textContent = conflict.status;
+			statusSpan.style.fontSize = '11px';
+			statusSpan.style.padding = '2px 8px';
+			statusSpan.style.borderRadius = '3px';
+			statusSpan.style.backgroundColor = 'var(--background-modifier-error)';
+			statusSpan.style.color = 'var(--text-on-accent)';
+			statusSpan.style.minWidth = '80px';
+			statusSpan.style.textAlign = 'center';
+
+			const fileSpan = fileRow.createSpan('conflict-file-name');
+			fileSpan.textContent = conflict.file;
+			fileSpan.style.flex = '1';
+			fileSpan.style.fontSize = '0.9em';
+			fileSpan.style.wordBreak = 'break-all';
+
+			const selectContainer = fileRow.createDiv('resolution-select');
+			selectContainer.style.display = 'flex';
+			selectContainer.style.gap = '5px';
+
+			const currentResolution = this.resolutions.get(conflict.file) || this.defaultResolution;
+
+			const createRadioBtn = (value: 'ours' | 'theirs' | 'manual', label: string, icon: string) => {
+				const btn = selectContainer.createEl('button', { text: icon });
+				btn.style.padding = '4px 8px';
+				btn.style.fontSize = '0.85em';
+				btn.style.cursor = 'pointer';
+				btn.style.borderRadius = '3px';
+				btn.style.border = currentResolution === value 
+					? '2px solid var(--interactive-accent)' 
+					: '1px solid var(--background-modifier-border)';
+				btn.style.backgroundColor = currentResolution === value 
+					? 'var(--interactive-accent)' 
+					: 'var(--background-modifier-form-field)';
+				btn.style.color = currentResolution === value 
+					? 'var(--text-on-accent)' 
+					: 'var(--text-normal)';
+				btn.title = label;
+				
+				btn.onclick = () => {
+					this.resolutions.set(conflict.file, value);
+					this.renderConflictFiles(container);
+				};
+			};
+
+			createRadioBtn('ours', '使用本地版本', '🏠');
+			createRadioBtn('theirs', '使用远程版本', '☁️');
+			createRadioBtn('manual', '手动解决', '✏️');
+		});
+	}
+
+	async resolveAllConflicts() {
+		const notice = new Notice('🔄 正在解决冲突...', 0);
+		
+		try {
+			for (const conflict of this.conflictedFiles) {
+				const resolution = this.resolutions.get(conflict.file) || this.defaultResolution;
+				await this.plugin.gitManager.resolveConflict(conflict.file, resolution);
+			}
+
+			await this.plugin.gitManager.completeMerge();
+			
+			notice.hide();
+			new Notice('✅ 冲突已解决，正在继续同步...');
+			this.close();
+
+			const hasRemote = await this.plugin.gitManager.hasRemote();
+			if (hasRemote) {
+				this.plugin.updateStatusBarProgress('pushing');
+				try {
+					await this.plugin.gitManager.push(this.plugin.settings.gitBranch);
+					this.plugin.updateStatusBarProgress('success');
+					new Notice('🎉 同步完成！');
+				} catch (pushError: any) {
+					this.plugin.updateStatusBarProgress('error');
+					new Notice('❌ 推送失败: ' + SafeExec.sanitizeErrorMessage(pushError.message));
+				}
+			}
+			
+			setTimeout(() => this.plugin.updateStatusBar(), 3000);
+		} catch (error: any) {
+			notice.hide();
+			new Notice('❌ 解决冲突失败: ' + SafeExec.sanitizeErrorMessage(error.message));
+		}
+	}
+
+	onClose() {
+		document.removeEventListener('keydown', this.keydownHandler);
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
+/**
+ * Git 用户配置模态框 - 配置 Git 用户名和邮箱
+ */
+class GitUserConfigModal extends Modal {
+	plugin: GitSyncPlugin;
+	private userName: string = '';
+	private userEmail: string = '';
+	private isGlobal: boolean = true;
+	private keydownHandler: (e: KeyboardEvent) => void;
+
+	constructor(app: App, plugin: GitSyncPlugin) {
+		super(app);
+		this.plugin = plugin;
+		
+		this.keydownHandler = (e: KeyboardEvent) => {
+			if (e.key === 'Enter') {
+				e.preventDefault();
+				e.stopPropagation();
+				this.saveConfig();
+			} else if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				this.close();
+			}
+		};
+	}
+
+	async onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+
+		contentEl.createEl('h2', { text: '⚙️ Git 用户配置' });
+		
+		const descEl = contentEl.createEl('p', {
+			text: 'Git 需要配置用户名和邮箱才能进行提交操作。请填写以下信息：',
+			cls: 'setting-item-description'
+		});
+		descEl.style.marginBottom = '20px';
+
+		// 用户名输入
+		const nameContainer = contentEl.createDiv('git-config-field');
+		nameContainer.style.marginBottom = '15px';
+		
+		const nameLabel = nameContainer.createEl('label', { text: '用户名' });
+		nameLabel.style.display = 'block';
+		nameLabel.style.marginBottom = '5px';
+		nameLabel.style.fontWeight = 'bold';
+		
+		const nameInput = nameContainer.createEl('input');
+		nameInput.type = 'text';
+		nameInput.placeholder = '例如: Zhang San';
+		nameInput.style.width = '100%';
+		nameInput.style.padding = '8px';
+		nameInput.style.borderRadius = '4px';
+		nameInput.style.border = '1px solid var(--background-modifier-border)';
+		nameInput.style.backgroundColor = 'var(--background-modifier-form-field)';
+		nameInput.style.color = 'var(--text-normal)';
+		nameInput.value = this.userName;
+		nameInput.oninput = () => {
+			this.userName = nameInput.value;
+		};
+
+		// 邮箱输入
+		const emailContainer = contentEl.createDiv('git-config-field');
+		emailContainer.style.marginBottom = '15px';
+		
+		const emailLabel = emailContainer.createEl('label', { text: '邮箱' });
+		emailLabel.style.display = 'block';
+		emailLabel.style.marginBottom = '5px';
+		emailLabel.style.fontWeight = 'bold';
+		
+		const emailInput = emailContainer.createEl('input');
+		emailInput.type = 'email';
+		emailInput.placeholder = '例如: your@email.com';
+		emailInput.style.width = '100%';
+		emailInput.style.padding = '8px';
+		emailInput.style.borderRadius = '4px';
+		emailInput.style.border = '1px solid var(--background-modifier-border)';
+		emailInput.style.backgroundColor = 'var(--background-modifier-form-field)';
+		emailInput.style.color = 'var(--text-normal)';
+		emailInput.value = this.userEmail;
+		emailInput.oninput = () => {
+			this.userEmail = emailInput.value;
+		};
+
+		// 全局/本地配置切换
+		const scopeContainer = contentEl.createDiv('git-config-scope');
+		scopeContainer.style.marginBottom = '20px';
+		scopeContainer.style.display = 'flex';
+		scopeContainer.style.alignItems = 'center';
+		scopeContainer.style.gap = '10px';
+		
+		const scopeCheckbox = scopeContainer.createEl('input');
+		scopeCheckbox.type = 'checkbox';
+		scopeCheckbox.checked = this.isGlobal;
+		scopeCheckbox.id = 'git-config-global';
+		scopeCheckbox.onchange = () => {
+			this.isGlobal = scopeCheckbox.checked;
+		};
+		
+		const scopeLabel = scopeContainer.createEl('label', { text: '设为全局配置（推荐）' });
+		scopeLabel.setAttribute('for', 'git-config-global');
+		scopeLabel.style.cursor = 'pointer';
+		scopeLabel.style.fontSize = '0.9em';
+		scopeLabel.style.color = 'var(--text-muted)';
+
+		// 按钮容器
+		const buttonContainer = contentEl.createDiv('button-container');
+		buttonContainer.style.display = 'flex';
+		buttonContainer.style.gap = '10px';
+		buttonContainer.style.justifyContent = 'flex-end';
+
+		const cancelBtn = buttonContainer.createEl('button', { text: '取消 (Esc)' });
+		cancelBtn.onclick = () => {
+			this.close();
+		};
+
+		const saveBtn = buttonContainer.createEl('button', { text: '保存并继续 (Enter)' });
+		saveBtn.classList.add('mod-cta');
+		saveBtn.onclick = () => {
+			this.saveConfig();
+		};
+		
+		// 聚焦到用户名输入框
+		nameInput.focus();
+		
+		document.addEventListener('keydown', this.keydownHandler);
+	}
+
+	async saveConfig() {
+		if (!this.userName.trim()) {
+			new Notice('❌ 请输入用户名');
+			return;
+		}
+		
+		if (!this.userEmail.trim()) {
+			new Notice('❌ 请输入邮箱');
+			return;
+		}
+		
+		const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+		if (!emailPattern.test(this.userEmail)) {
+			new Notice('❌ 邮箱格式不正确');
+			return;
+		}
+
+		try {
+			await this.plugin.gitManager.setGitUserConfig(
+				this.userName.trim(),
+				this.userEmail.trim(),
+				this.isGlobal
+			);
+			
+			new Notice(`✅ Git 用户配置已保存: ${this.userName} <${this.userEmail}>`);
+			this.close();
+			
+			// 继续同步流程
+			this.plugin.syncNow();
+		} catch (error: any) {
+			new Notice('❌ ' + SafeExec.sanitizeErrorMessage(error.message || '保存失败'));
+		}
+	}
+
+	onClose() {
+		document.removeEventListener('keydown', this.keydownHandler);
 		const { contentEl } = this;
 		contentEl.empty();
 	}
