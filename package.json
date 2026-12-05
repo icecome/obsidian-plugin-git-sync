@@ -6,6 +6,8 @@
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+		"test": "node tests/build.mjs && node --test \"tests/*.test.ts\"",
+		"lint": "tsc -noEmit -skipLibCheck --noUnusedLocals --noUnusedParameters",
 		"version": "node version-bump.mjs && git add dist/manifest.json dist/versions.json"
 	},
 	"keywords": [
