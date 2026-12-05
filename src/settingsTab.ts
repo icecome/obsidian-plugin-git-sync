@@ -1,7 +1,10 @@
-import { App, Modal, PluginSettingTab, Setting, Notice, Platform, MarkdownRenderer } from 'obsidian';
-import GitSyncPlugin from './main';
+import { App, PluginSettingTab, Setting, Notice, Modal } from 'obsidian';
+import type GitSyncPlugin from './main';
 import { AuthMethod } from './authManager';
+import { PullStrategy } from './gitManager';
 import { SafeExec } from './safeExec';
+import { WizardModal } from './modals';
+import { t, detectLocale, setLocale, LocaleCode } from './i18n';
 
 export class GitSyncSettingTab extends PluginSettingTab {
 	plugin: GitSyncPlugin;
@@ -11,736 +14,854 @@ export class GitSyncSettingTab extends PluginSettingTab {
 		this.plugin = plugin;
 	}
 
-	/**
-	 * 检测 URL 中是否包含凭据
-	 */
 	private containsCredentials(url: string): boolean {
 		if (!url) return false;
-		
-		if (url.match(/https?:\/\/[^:]+:[^@]+@/)) {
-			return true;
-		}
-		
-		if (url.match(/https?:\/\/[^@]+@/)) {
-			return true;
-		}
-		
-		return false;
+		return /https?:\/\/[^/\s]+@/.test(url);
 	}
 
-	async display(): Promise<void> {
+	display(): void {
 		const { containerEl } = this;
-
 		containerEl.empty();
+		containerEl.createEl('h2', { text: t('settings.title') });
 
-		containerEl.createEl('h2', { text: 'Git Sync 设置' });
-
-		// 身份验证方式选择
-		containerEl.createEl('h3', { text: '🔐 身份验证设置', cls: 'setting-item-heading' });
-		
-		// 认证方式选择
 		new Setting(containerEl)
-			.setName('认证方式')
-			.setDesc('选择 Git 身份验证方式')
-			.addDropdown(dropdown => dropdown
-				.addOption('credential-helper', 'Git 凭据管理器（推荐）')
-				.addOption('ssh', 'SSH 密钥')
-				.addOption('https', 'HTTPS（手动输入）')
-				.setValue(this.plugin.settings.authMethod)
-				.onChange(async (value: AuthMethod) => {
-					this.plugin.settings.authMethod = value;
-					await this.plugin.saveSettings();
-					this.display(); // 重新渲染
-				}));
+			.setName(t('command.setupWizard'))
+			.setDesc(t('modal.wizard.doneHint'))
+			.addButton(button =>
+				button.setButtonText(t('command.setupWizard')).setCta().onClick(() => {
+					new WizardModal(this.app, this.plugin).open();
+				})
+			);
 
-		// 显示认证状态提示（SSH密钥/凭据管理器）
-		await this.displayAuthStatus(containerEl);
+		this.renderAuthSection(containerEl);
+		this.renderRepoSection(containerEl);
+		this.renderRemoteSection(containerEl);
+		this.renderAutoSyncSection(containerEl);
+		this.renderIgnoreSection(containerEl);
+		this.renderNotificationSection(containerEl);
+		this.renderLanguageSection(containerEl);
+	}
 
-		// 根据认证方式显示不同的配置
-		if (this.plugin.settings.authMethod === 'ssh') {
-			this.displaySSHSettings(containerEl);
-		} else if (this.plugin.settings.authMethod === 'credential-helper') {
-			this.displayCredentialHelperSettings(containerEl);
-		}
+	// ---------- 认证 ----------
 
-		containerEl.createEl('hr');
+	private renderAuthSection(containerEl: HTMLElement): void {
+		containerEl.createEl('h3', { text: t('settings.authSection') });
 
-		// 仓库根目录设置
-		containerEl.createEl('h3', { text: '📁 仓库根目录设置', cls: 'setting-item-heading' });
-		
-		// Git 仓库根目录输入框（放在标题下方）
 		new Setting(containerEl)
-			.setName('Git 仓库根目录')
-			.setDesc('相对于 vault 根目录的路径（留空表示使用 vault 根目录）')
-			.addText(text => text
-				.setPlaceholder('例如：notes 或 documents/git-repo')
-				.setValue(this.plugin.settings.repoRootPath)
-				.onChange(async (value) => {
-					this.plugin.settings.repoRootPath = value;
-					await this.plugin.saveSettings();
-				}))
-			.addButton(button => button
-				.setButtonText('应用')
-				.setTooltip('应用新的仓库路径设置')
-				.setCta()
-				.onClick(async () => {
-					this.plugin.reinitializeGitManager();
-					new Notice('✅ 已应用新的仓库路径');
-					this.display();
-				}));
-		
-		// 显示当前仓库路径信息和状态（放在输入框下方）
-		const currentRepoPath = this.plugin.settings.repoRootPath || '（vault 根目录）';
-		const repoInfoDiv = containerEl.createDiv('repo-path-info');
-		repoInfoDiv.style.padding = '10px';
-		repoInfoDiv.style.marginTop = '15px';
-		repoInfoDiv.style.backgroundColor = 'var(--background-modifier-form-field)';
-		repoInfoDiv.style.borderRadius = '5px';
-		repoInfoDiv.style.fontSize = '0.9em';
-		
-		// 路径和初始化按钮放在同一行
-		const pathRow = repoInfoDiv.createDiv('path-row');
-		pathRow.style.display = 'flex';
-		pathRow.style.alignItems = 'center';
-		pathRow.style.justifyContent = 'space-between';
-		pathRow.style.flexWrap = 'wrap';
-		pathRow.style.gap = '10px';
-		
-		const pathText = pathRow.createEl('p', { 
-			text: `📂 当前 Git 仓库路径：${currentRepoPath}`,
-			cls: 'setting-item-heading'
-		});
-		pathText.style.margin = '0';
-		
-		// 检查当前路径是否是 Git 仓库
-		const isRepo = await this.plugin.gitManager.isGitRepository();
-		
-		if (!isRepo) {
-			const initBtn = pathRow.createEl('button', { text: '🔧 初始化 Git 仓库' });
-			initBtn.onclick = async () => {
-				try {
-					await this.plugin.initRepository();
-					this.display();
-				} catch (error: any) {
-					new Notice('❌ 初始化失败: ' + SafeExec.sanitizeErrorMessage(error.message));
-				}
-			};
-		}
-		
-		// 状态信息
-		if (isRepo) {
-			const statusEl = repoInfoDiv.createEl('p', { text: '✅ 当前路径已是 Git 仓库' });
-			statusEl.style.color = 'var(--text-success)';
-			statusEl.style.marginTop = '10px';
-			statusEl.style.marginBottom = '0';
-			
-			// 显示更多仓库信息
-			try {
-				const currentBranch = await this.plugin.gitManager.getCurrentBranch();
-				const remoteUrl = await this.plugin.gitManager.getRemoteUrl();
-				const changeStats = await this.plugin.gitManager.getChangeStats();
-				
-				const detailsDiv = repoInfoDiv.createDiv('repo-details');
-				detailsDiv.style.marginTop = '10px';
-				detailsDiv.style.fontSize = '0.85em';
-				detailsDiv.style.color = 'var(--text-muted)';
-				
-				detailsDiv.createEl('p', { text: `🌿 当前分支：${currentBranch || '未知'}` });
-				if (remoteUrl) {
-					detailsDiv.createEl('p', { text: `📡 远程仓库：${remoteUrl}` });
-				} else {
-					detailsDiv.createEl('p', { text: '⚠️ 未配置远程仓库' });
-				}
-				
-				if (changeStats.added + changeStats.modified + changeStats.deleted > 0) {
-					detailsDiv.createEl('p', { 
-						text: `📝 待提交：新增 ${changeStats.added}，修改 ${changeStats.modified}，删除 ${changeStats.deleted}` 
-					});
-				} else {
-					detailsDiv.createEl('p', { text: '✓ 没有待提交的更改' });
-				}
-			} catch (e) {
-				// 忽略错误
-			}
-		} else {
-			const statusEl = repoInfoDiv.createEl('p', { text: '⚠️ 当前路径不是 Git 仓库，请先初始化' });
-			statusEl.style.color = 'var(--text-warning)';
-			statusEl.style.marginTop = '10px';
-			statusEl.style.marginBottom = '0';
-		}
-
-		containerEl.createEl('hr');
-
-		// 显示当前 Git 配置的远程仓库地址
-		const currentRemoteUrl = await this.plugin.gitManager.getRemoteUrl();
-		if (currentRemoteUrl) {
-			const remoteInfoDiv = containerEl.createDiv('current-remote-info');
-			remoteInfoDiv.style.padding = '10px';
-			remoteInfoDiv.style.marginBottom = '15px';
-			remoteInfoDiv.style.backgroundColor = 'var(--background-modifier-form-field)';
-			remoteInfoDiv.style.borderRadius = '5px';
-			remoteInfoDiv.style.fontSize = '0.9em';
-			
-			remoteInfoDiv.createEl('p', { 
-				text: `📡 当前 Git 配置的远程仓库：`,
-				cls: 'setting-item-heading'
-			});
-			
-			const urlEl = remoteInfoDiv.createEl('code', { 
-				text: currentRemoteUrl,
-				cls: 'remote-url-display'
-			});
-			urlEl.style.wordBreak = 'break-all';
-			urlEl.style.fontSize = '0.85em';
-			
-			// 检查设置中的 URL 和 Git 配置是否一致
-			if (currentRemoteUrl !== this.plugin.settings.gitRemoteUrl && this.plugin.settings.gitRemoteUrl) {
-				const warningEl = remoteInfoDiv.createEl('p', { 
-					text: '⚠️ 警告：设置中的 URL 与 Git 配置不一致，点击下方"应用并更新"按钮同步',
-					cls: 'remote-url-warning'
-				});
-				warningEl.style.color = 'var(--text-warning)';
-				warningEl.style.marginTop = '8px';
-			}
-		}
-
-		// 远程仓库 URL
-		new Setting(containerEl)
-			.setName('远程仓库 URL')
-			.setDesc('Git 远程仓库的 URL（支持 HTTPS 或 SSH 格式）')
-			.addText(text => text
-				.setPlaceholder('https://github.com/username/repo.git 或 git@github.com:username/repo.git')
-				.setValue(this.plugin.settings.gitRemoteUrl)
-				.onChange(async (value) => {
-					this.plugin.settings.gitRemoteUrl = value;
-					await this.plugin.saveSettings();
-					
-					if (this.containsCredentials(value)) {
-						new Notice('⚠️ 警告：URL 中包含凭据，存在安全风险！建议使用凭据管理器或 SSH', 8000);
-					}
-					
-					if (value.startsWith('https://') && this.plugin.settings.authMethod === 'ssh') {
-						const sshUrl = this.plugin.authManager.convertToSSH(value);
-						if (sshUrl) {
-							new Notice(`💡 提示：SSH 格式为 ${sshUrl}`);
-						}
-					}
-				}))
-			.addButton(button => button
-				.setButtonText('应用并更新')
-				.setTooltip('将设置中的 URL 和分支应用到 Git 配置')
-				.setCta()
-				.onClick(async () => {
-					if (!this.plugin.settings.gitRemoteUrl) {
-						new Notice('❌ 请先输入远程仓库 URL');
-						return;
-					}
-					
-					if (this.containsCredentials(this.plugin.settings.gitRemoteUrl)) {
-						new Notice('⚠️ 警告：URL 中包含凭据，存在安全风险！', 8000);
-					}
-					
-					try {
-						const isRepo = await this.plugin.gitManager.isGitRepository();
-						if (!isRepo) {
-							new Notice('❌ 当前路径不是 Git 仓库，请先初始化');
-							return;
-						}
-						
-						await this.plugin.gitManager.addRemote(this.plugin.settings.gitRemoteUrl);
-						await this.plugin.gitManager.setBranch(this.plugin.settings.gitBranch);
-						
-						new Notice('✅ 远程仓库 URL 和分支已更新到 Git 配置');
+			.setName(t('settings.authMethod'))
+			.setDesc(t('settings.authMethodDesc'))
+			.addDropdown(dropdown =>
+				dropdown
+					.addOption('credential-helper', t('settings.authCredentialHelper'))
+					.addOption('ssh', t('settings.authSsh'))
+					.addOption('https', t('settings.authHttps'))
+					.setValue(this.plugin.settings.authMethod)
+					.onChange(async (value: AuthMethod) => {
+						this.plugin.settings.authMethod = value;
+						await this.plugin.saveSettings();
+						await this.plugin.applyAuthSettings();
 						this.display();
-					} catch (error: any) {
-						new Notice('❌ 更新失败: ' + SafeExec.sanitizeErrorMessage(error.message));
-					}
-				}));
-		
-		// 检测 URL 中是否包含凭据并显示警告
-		if (this.containsCredentials(this.plugin.settings.gitRemoteUrl)) {
-			const warningDiv = containerEl.createDiv('credential-warning');
-			warningDiv.style.padding = '10px';
-			warningDiv.style.marginTop = '10px';
-			warningDiv.style.backgroundColor = 'var(--background-modifier-warning)';
-			warningDiv.style.borderRadius = '5px';
-			warningDiv.style.color = 'var(--text-warning)';
-			warningDiv.createEl('strong', { text: '⚠️ 安全警告' });
-			warningDiv.createEl('p', { 
-				text: 'URL 中包含凭据（用户名/密码或 Token），这存在安全风险：\n• 凭据会以明文形式存储在配置文件中\n• 其他应用或用户可能读取到凭据\n• 建议使用凭据管理器或 SSH 方式认证'
-			});
+					})
+			);
+
+		// 认证状态摘要
+		const statusDiv = containerEl.createDiv();
+		statusDiv.style.padding = '8px 10px';
+		statusDiv.style.marginBottom = '12px';
+		statusDiv.style.borderRadius = '5px';
+		statusDiv.style.backgroundColor = 'var(--background-modifier-form-field)';
+		statusDiv.style.fontSize = '0.9em';
+
+		void (async () => {
+			const hasSSH = await this.plugin.authManager.hasSSHKey();
+			const helper = await this.plugin.authManager.hasCredentialHelper();
+			statusDiv.empty();
+			if (hasSSH) statusDiv.createEl('p', { text: t('auth.sshDetected'), cls: 'credential-status-ok' });
+			if (helper) {
+				statusDiv.createEl('p', {
+					text: t('auth.credConfigured', { helper: 'credential.helper' }),
+					cls: 'credential-status-ok',
+				});
+			}
+			if (!hasSSH && !helper) {
+				statusDiv.createEl('p', { text: t('auth.tip'), cls: 'credential-status-warning' });
+			}
+		})();
+
+		switch (this.plugin.settings.authMethod) {
+			case 'ssh':
+				this.renderSshSettings(containerEl);
+				break;
+			case 'https':
+			case 'token':
+				this.renderHttpsSettings(containerEl);
+				break;
+			default:
+				this.renderCredentialHelperSettings(containerEl);
 		}
 
-		// 如果是 SSH 方式，显示 URL 转换按钮
-		if (this.plugin.settings.authMethod === 'ssh' && this.plugin.settings.gitRemoteUrl.startsWith('https://')) {
+		this.renderConnectionTest(containerEl);
+	}
+
+	private renderSshSettings(containerEl: HTMLElement): void {
+		void (async () => {
+			const keys = await this.plugin.authManager.getSSHKeys();
+
+			if (keys.length > 0) {
+				new Setting(containerEl)
+					.setName(t('auth.selectKey'))
+					.setDesc(t('auth.selectKeyDesc'))
+					.addDropdown(dropdown => {
+						for (const key of keys) {
+							dropdown.addOption(key.name, key.name + (key.hasPublic ? ` ${t('auth.keyWithPublic')}` : ''));
+						}
+						const current = this.plugin.settings.sshKeyName || keys[0].name;
+						return dropdown.setValue(current).onChange(async value => {
+							this.plugin.settings.sshKeyName = value;
+							await this.plugin.saveSettings();
+							await this.plugin.applyAuthSettings();
+							this.display();
+						});
+					});
+
+				const selected = keys.find(key => key.name === (this.plugin.settings.sshKeyName || keys[0].name));
+				if (selected?.hasPublic) {
+					void (async () => {
+						const publicKey = await this.plugin.authManager.getSSHPublicKey(selected.name);
+						if (!publicKey) return;
+						const info = containerEl.createDiv();
+						info.style.padding = '10px';
+						info.style.marginTop = '8px';
+						info.style.borderRadius = '5px';
+						info.style.backgroundColor = 'var(--background-secondary)';
+						info.createEl('h4', { text: t('auth.publicKeyTitle') });
+						const pre = info.createEl('pre', { text: publicKey });
+						pre.style.fontSize = '0.78em';
+						pre.style.whiteSpace = 'pre-wrap';
+						pre.style.wordBreak = 'break-all';
+						const copyBtn = info.createEl('button', { text: t('auth.copyPublicKey') });
+						copyBtn.onclick = async () => {
+							await navigator.clipboard.writeText(publicKey);
+							new Notice(t('auth.publicKeyCopied'));
+						};
+					})();
+				}
+			}
+
 			new Setting(containerEl)
-				.setName('转换为 SSH URL')
-				.setDesc('将 HTTPS URL 转换为 SSH 格式')
-				.addButton(button => button
-					.setButtonText('转换')
+				.setName(t('auth.generateKey'))
+				.setDesc(t('auth.generateKeyDesc'))
+				.addButton(button =>
+					button.setButtonText(t('auth.generateBtn')).setCta().onClick(() => {
+						new GenerateSSHKeyModal(this.app, this.plugin).open();
+					})
+				);
+
+			new Setting(containerEl)
+				.setName(t('auth.testSsh'))
+				.setDesc(t('auth.testSshDesc'))
+				.addButton(button =>
+					button.setButtonText(t('auth.testSshBtn')).onClick(async () => {
+						const host = this.plugin.authManager.detectGitHost(this.plugin.settings.gitRemoteUrl);
+						new Notice(t('auth.testingHost', { host }));
+						const ok = await this.plugin.authManager.testSSHConnection(host);
+						new Notice(ok ? t('auth.sshOk') : t('auth.sshFailed'));
+					})
+				);
+		})();
+	}
+
+	private renderHttpsSettings(containerEl: HTMLElement): void {
+		let username = this.plugin.settings.httpsUsername;
+		let token = '';
+
+		new Setting(containerEl)
+			.setName(t('settings.httpsUser'))
+			.setDesc(t('settings.httpsUserDesc'))
+			.addText(text =>
+				text.setValue(username).onChange(async value => {
+					username = value;
+					this.plugin.settings.httpsUsername = value;
+					await this.plugin.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName(t('settings.httpsToken'))
+			.setDesc(t('settings.httpsTokenDesc'))
+			.addText(text => {
+				text.inputEl.type = 'password';
+				text.setPlaceholder(this.plugin.getStoredToken() ? '••••••••' : 'ghp_xxx').onChange(value => {
+					token = value;
+				});
+				return text;
+			})
+			.addButton(button =>
+				button
+					.setButtonText(t('settings.httpsSave'))
 					.setCta()
 					.onClick(async () => {
-						const sshUrl = this.plugin.authManager.convertToSSH(this.plugin.settings.gitRemoteUrl);
-						if (sshUrl) {
-							this.plugin.settings.gitRemoteUrl = sshUrl;
-							await this.plugin.saveSettings();
-							this.display();
-							new Notice('✅ 已转换为 SSH URL');
-						} else {
-							new Notice('❌ 无法转换此 URL');
+						if (!token) {
+							new Notice(t('settings.httpsNeedToken'));
+							return;
 						}
-					}));
-		}
-
-		// 分支设置
-		new Setting(containerEl)
-			.setName('分支名称')
-			.setDesc('Git 分支名称（默认 main）')
-			.addText(text => text
-				.setPlaceholder('main')
-				.setValue(this.plugin.settings.gitBranch)
-				.onChange(async (value) => {
-					this.plugin.settings.gitBranch = value || 'main';
-					await this.plugin.saveSettings();
-				}));
-
-		// 凭据管理器设置（如果是凭据管理器方式）
-		if (this.plugin.settings.authMethod === 'credential-helper') {
-			containerEl.createEl('hr');
-			containerEl.createEl('h3', { text: '🔑 凭据管理器设置', cls: 'setting-item-heading' });
-			
-			new Setting(containerEl)
-				.setName('检查凭据状态')
-				.setDesc('查看 Git 凭据管理器的状态和已存储的凭据')
-				.addButton(button => button
-					.setButtonText('检查凭据')
-					.onClick(async () => {
-						button.setDisabled(true);
-						button.setButtonText('检查中...');
-						
-						const status = await this.plugin.authManager.checkCredentialStatus();
-						
-						// 显示结果
-						const modal = new Modal(this.app);
-						const { contentEl } = modal;
-						
-						contentEl.createEl('h3', { text: '🔑 Git 凭据状态' });
-						
-						const resultDiv = contentEl.createDiv();
-						resultDiv.style.whiteSpace = 'pre-wrap';
-						resultDiv.style.fontFamily = 'monospace';
-						resultDiv.style.fontSize = '0.85em';
-						resultDiv.style.lineHeight = '1.6';
-						resultDiv.style.padding = '10px';
-						resultDiv.style.backgroundColor = 'var(--background-secondary)';
-						resultDiv.style.borderRadius = '5px';
-						resultDiv.textContent = status.details;
-						
-						const closeBtn = contentEl.createEl('button', { text: '关闭' });
-						closeBtn.style.marginTop = '15px';
-						closeBtn.onclick = () => modal.close();
-						
-						modal.open();
-						
-						button.setDisabled(false);
-						button.setButtonText('检查凭据');
-					}));
-			
-			new Setting(containerEl)
-				.setName('清除凭据')
-				.setDesc('清除已存储的 Git 凭据（用于测试无凭据情况）')
-				.addButton(button => button
-					.setButtonText('清除凭据')
-					.setWarning()
-					.onClick(async () => {
-						const result = await this.plugin.authManager.clearCredentials();
-						new Notice(result.message, result.success ? 5000 : 3000);
-					}));
-		}
-
-		// 连接测试按钮和结果显示区域
-		const testConnectionContainer = containerEl.createDiv('test-connection-container');
-		testConnectionContainer.style.marginTop = '15px';
-		testConnectionContainer.style.marginBottom = '15px';
-		
-		new Setting(testConnectionContainer)
-			.setName('🌐 测试连接')
-			.setDesc('测试与远程仓库的连接，检查网络环境和认证配置')
-			.addButton(button => button
-				.setButtonText('开始测试')
-				.setCta()
-				.onClick(async () => {
-					// 显示加载状态
-					button.setDisabled(true);
-					button.setButtonText('测试中...');
-					
-					// 清除之前的结果
-					const existingResult = testConnectionContainer.querySelector('.connection-test-result');
-					if (existingResult) {
-						existingResult.remove();
+						this.plugin.setStoredToken(token);
+						this.plugin.settings.httpsUsername = username;
+						await this.plugin.saveSettings();
+						await this.plugin.applyAuthSettings();
+						new Notice(t('settings.httpsSaved'));
+						this.display();
+					})
+			)
+			.addButton(button =>
+				button.setButtonText(t('settings.clearCredentialBtn')).onClick(async () => {
+					this.plugin.setStoredToken('');
+					await this.plugin.applyAuthSettings();
+					const host = this.plugin.authManager.extractHostFromUrl(this.plugin.settings.gitRemoteUrl);
+					try {
+						await this.plugin.authManager.rejectHttpsCredential(host);
+					} catch {
+						// 凭据管理器不支持清理时忽略
 					}
-					
-					// 显示加载中提示
-					const loadingDiv = testConnectionContainer.createDiv('connection-test-result connection-test-loading');
-					loadingDiv.createEl('h4', { text: '🔄 正在测试连接...' });
-					loadingDiv.createEl('p', { text: '请稍候，正在检查网络环境和仓库连接...' });
-					
-					// 执行测试
+					new Notice(t('settings.httpsCleared'));
+					this.display();
+				})
+			);
+	}
+
+	private renderCredentialHelperSettings(containerEl: HTMLElement): void {
+		void (async () => {
+			const hasHelper = await this.plugin.authManager.hasCredentialHelper();
+
+			if (!hasHelper) {
+				new Setting(containerEl)
+					.setName(t('auth.helperSetup'))
+					.setDesc(t('auth.helperSetupDesc'))
+					.addButton(button =>
+						button.setButtonText(t('auth.helperSetupBtn')).setCta().onClick(async () => {
+							await this.plugin.authManager.setupCredentialHelper();
+							new Notice(t('auth.helperSetupDone'));
+							this.display();
+						})
+					);
+			}
+
+			new Setting(containerEl)
+				.setName(t('settings.checkCredential'))
+				.setDesc(t('settings.checkCredentialDesc'))
+				.addButton(button =>
+					button.setButtonText(t('settings.checkCredentialBtn')).onClick(async () => {
+						button.setDisabled(true);
+						button.setButtonText(t('settings.checking'));
+						const status = await this.plugin.authManager.checkCredentialStatus();
+						const modal = new Modal(this.app);
+						modal.contentEl.createEl('h3', { text: t('settings.checkCredential') });
+						const body = modal.contentEl.createEl('pre', { text: status.details });
+						body.style.whiteSpace = 'pre-wrap';
+						body.style.fontSize = '0.85em';
+						const closeBtn = modal.contentEl.createEl('button', { text: t('common.close') });
+						closeBtn.style.marginTop = '12px';
+						closeBtn.onclick = () => modal.close();
+						modal.open();
+						button.setDisabled(false);
+						button.setButtonText(t('settings.checkCredentialBtn'));
+					})
+				);
+
+			new Setting(containerEl)
+				.setName(t('settings.clearCredential'))
+				.setDesc(t('settings.clearCredentialDesc'))
+				.addButton(button =>
+					button.setButtonText(t('settings.clearCredentialBtn')).setWarning().onClick(async () => {
+						const result = await this.plugin.authManager.clearCredentials();
+						new Notice(result.message, result.success ? 5000 : 8000);
+					})
+				);
+		})();
+	}
+
+	private renderConnectionTest(containerEl: HTMLElement): void {
+		const container = containerEl.createDiv();
+		container.style.marginTop = '10px';
+		container.style.marginBottom = '15px';
+
+		new Setting(container)
+			.setName(t('settings.testConnection'))
+			.setDesc(t('settings.testConnectionDesc'))
+			.addButton(button =>
+				button.setButtonText(t('settings.startTest')).setCta().onClick(async () => {
+					button.setDisabled(true);
+					button.setButtonText(t('settings.testing'));
+
+					const previous = container.querySelector('.git-sync-test-result');
+					if (previous) previous.remove();
+
 					const result = await this.plugin.authManager.testConnection(
 						this.plugin.settings.gitRemoteUrl,
 						this.plugin.settings.authMethod
 					);
-					
-					// 移除加载提示
-					loadingDiv.remove();
-					
-					// 显示结果
-					const resultDiv = testConnectionContainer.createDiv('connection-test-result');
-					resultDiv.classList.add(result.success ? 'connection-test-success' : 'connection-test-failed');
-					
-					resultDiv.createEl('h4', { text: result.message });
-					
-					if (result.details) {
-						const detailsEl = resultDiv.createEl('pre', { text: result.details });
-						detailsEl.style.marginTop = '10px';
-						detailsEl.style.fontSize = '0.85em';
-						detailsEl.style.whiteSpace = 'pre-wrap';
-					}
-					
-					button.setDisabled(false);
-					button.setButtonText('开始测试');
-				}));
 
+					const resultDiv = container.createDiv({ cls: 'git-sync-test-result connection-test-result' });
+					resultDiv.classList.add(result.success ? 'connection-test-success' : 'connection-test-failed');
+					resultDiv.createEl('h4', { text: result.message });
+					if (result.details) {
+						const pre = resultDiv.createEl('pre', { text: result.details });
+						pre.style.whiteSpace = 'pre-wrap';
+						pre.style.fontSize = '0.82em';
+					}
+
+					button.setDisabled(false);
+					button.setButtonText(t('settings.startTest'));
+				})
+			);
+	}
+
+	// ---------- 仓库 ----------
+
+	private renderRepoSection(containerEl: HTMLElement): void {
+		containerEl.createEl('h3', { text: t('settings.repoSection') });
+
+		new Setting(containerEl)
+			.setName(t('settings.repoRoot'))
+			.setDesc(t('settings.repoRootDesc'))
+			.addText(text => {
+				text.setPlaceholder(t('settings.repoRootPlaceholder'))
+					.setValue(this.plugin.settings.repoRootPath)
+					.onChange(async value => {
+						this.plugin.settings.repoRootPath = value;
+						await this.plugin.saveSettings();
+					});
+				// 失焦时应用新路径，避免逐字符触发重初始化
+				text.inputEl.addEventListener('blur', () => {
+					this.plugin.reinitializeGitManager();
+				});
+				return text;
+			})
+			.addButton(button =>
+				button
+					.setButtonText(t('settings.repoApply'))
+					.setTooltip(t('settings.repoApplyTooltip'))
+					.setCta()
+					.onClick(() => {
+						this.plugin.reinitializeGitManager();
+						new Notice(t('settings.repoApplied'));
+						this.display();
+					})
+			);
+
+		const infoDiv = containerEl.createDiv();
+		infoDiv.style.padding = '10px';
+		infoDiv.style.marginTop = '10px';
+		infoDiv.style.borderRadius = '5px';
+		infoDiv.style.backgroundColor = 'var(--background-modifier-form-field)';
+		infoDiv.style.fontSize = '0.9em';
+
+		const currentPath = this.plugin.settings.repoRootPath || t('settings.repoVaultRoot');
+		infoDiv.createEl('p', { text: t('settings.repoCurrent', { path: currentPath }) });
+
+		void (async () => {
+			const isRepo = await this.plugin.gitManager.isGitRepository();
+			if (!isRepo) {
+				const warn = infoDiv.createEl('p', { text: t('settings.repoNotRepo') });
+				warn.style.color = 'var(--text-warning)';
+				const initBtn = infoDiv.createEl('button', { text: t('modal.sync.init') });
+				initBtn.onclick = async () => {
+					await this.plugin.initRepository();
+					this.display();
+				};
+				return;
+			}
+
+			const ok = infoDiv.createEl('p', { text: t('settings.repoIsRepo') });
+			ok.style.color = 'var(--text-success)';
+
+			const branch = await this.plugin.gitManager.getCurrentBranch();
+			const remote = await this.plugin.gitManager.getRemoteUrl();
+			const stats = await this.plugin.gitManager.getChangeStats();
+
+			infoDiv.createEl('p', { text: t('settings.repoBranch', { branch: branch || t('common.unknown') }) });
+			infoDiv.createEl('p', {
+				text: remote ? t('settings.repoRemote', { url: remote }) : t('settings.repoNoRemote'),
+			});
+			infoDiv.createEl('p', {
+				text:
+					stats.total > 0
+						? t('settings.repoPending', {
+								added: stats.added,
+								modified: stats.modified,
+								deleted: stats.deleted,
+							})
+						: t('settings.repoClean'),
+			});
+		})();
+	}
+
+	// ---------- 远程 ----------
+
+	private renderRemoteSection(containerEl: HTMLElement): void {
 		containerEl.createEl('hr');
 
-		// 自动同步设置
-		containerEl.createEl('h3', { text: '⚙️ 自动同步设置', cls: 'setting-item-heading' });
-
-		new Setting(containerEl)
-			.setName('启用自动同步')
-			.setDesc('定时自动同步到远程仓库')
-			.addToggle(toggle => toggle
-				.setValue(this.plugin.settings.autoSync)
-				.onChange(async (value) => {
-					this.plugin.settings.autoSync = value;
-					await this.plugin.saveSettings();
-					if (value) {
-						this.plugin.startAutoSync();
-					} else {
-						this.plugin.stopAutoSync();
-					}
-					this.display();
-				}));
-
-		if (this.plugin.settings.autoSync) {
-			new Setting(containerEl)
-				.setName('同步间隔')
-				.setDesc('自动同步的时间间隔（分钟）')
-				.addSlider(slider => slider
-					.setLimits(5, 120, 5)
-					.setValue(this.plugin.settings.autoSyncInterval)
-					.setDynamicTooltip()
-					.onChange(async (value) => {
-						this.plugin.settings.autoSyncInterval = value;
-						await this.plugin.saveSettings();
-					}));
-		}
-
-		new Setting(containerEl)
-			.setName('推送前拉取')
-			.setDesc('推送前自动拉取远程更改（避免冲突）')
-			.addToggle(toggle => toggle
-				.setValue(this.plugin.settings.pullBeforePush)
-				.onChange(async (value) => {
-					this.plugin.settings.pullBeforePush = value;
-					await this.plugin.saveSettings();
-				}));
-
-		// 提交信息模板
-		new Setting(containerEl)
-			.setName('提交信息模板')
-			.setDesc('{{date}} 会被替换为当前时间')
-			.addText(text => text
-				.setPlaceholder('vault backup: {{date}}')
-				.setValue(this.plugin.settings.commitMessageTemplate)
-				.onChange(async (value) => {
-					this.plugin.settings.commitMessageTemplate = value;
-					await this.plugin.saveSettings();
-				}));
-
-		// 状态栏设置
-		new Setting(containerEl)
-			.setName('显示状态栏')
-			.setDesc('在状态栏显示 Git 同步状态')
-			.addToggle(toggle => toggle
-				.setValue(this.plugin.settings.showStatusBar)
-				.onChange(async (value) => {
-					this.plugin.settings.showStatusBar = value;
-					await this.plugin.saveSettings();
-					this.plugin.updateStatusBar();
-				}));
-	}
-
-	/**
-	 * 显示认证状态（SSH密钥/凭据管理器）- 放在认证方式下方
-	 */
-	async displayAuthStatus(containerEl: HTMLElement): Promise<void> {
-		const status = await this.plugin.authManager.getCredentialHelperStatus();
-		const hasSSH = await this.plugin.authManager.hasSSHKey();
-
-		const div = containerEl.createDiv('auth-status');
-		div.style.padding = '10px';
-		div.style.marginTop = '10px';
-		div.style.marginBottom = '15px';
-		div.style.backgroundColor = 'var(--background-modifier-form-field)';
-		div.style.borderRadius = '5px';
-		div.style.fontSize = '0.9em';
-
-		if (hasSSH) {
-			const sshEl = div.createEl('p', { text: '✅ 检测到 SSH 密钥，推荐使用 SSH 方式' });
-			sshEl.style.color = 'var(--text-success)';
-			sshEl.style.margin = '0';
-		}
-		
-		if (status.configured) {
-			const credEl = div.createEl('p', { 
-				text: `✅ 已配置凭据管理器：${status.helper}` 
-			});
-			credEl.style.color = 'var(--text-success)';
-			credEl.style.margin = hasSSH ? '5px 0 0 0' : '0';
-		}
-		
-		if (!hasSSH && !status.configured) {
-			const tipEl = div.createEl('p', { 
-				text: '💡 建议配置 Git 凭据管理器或 SSH 密钥以提高安全性' 
-			});
-			tipEl.style.color = 'var(--text-muted)';
-			tipEl.style.margin = '0';
-		}
-	}
-
-	/**
-	 * 显示 SSH 设置
-	 */
-	async displaySSHSettings(containerEl: HTMLElement): Promise<void> {
-		const sshKeys = await this.plugin.authManager.getSSHKeys();
-		
-		// SSH 密钥选择
-		if (sshKeys.length > 0) {
-			new Setting(containerEl)
-				.setName('选择 SSH 密钥')
-				.setDesc('选择要使用的 SSH 私钥')
-				.addDropdown(dropdown => {
-					sshKeys.forEach(key => {
-						dropdown.addOption(key.name, key.name + (key.hasPublic ? ' (有公钥)' : ''));
-					});
-					return dropdown
-						.setValue(this.plugin.settings.sshKeyName || sshKeys[0].name)
-						.onChange(async (value) => {
-							this.plugin.settings.sshKeyName = value;
-							await this.plugin.saveSettings();
-							this.display();
-						});
-				});
-
-			// 显示公钥内容
-			const selectedKey = sshKeys.find(k => k.name === (this.plugin.settings.sshKeyName || sshKeys[0].name));
-			if (selectedKey && selectedKey.hasPublic) {
-				const publicKeyContent = await this.plugin.authManager.getSSHPublicKey(selectedKey.name);
-				if (publicKeyContent) {
-					const keyInfo = containerEl.createDiv('ssh-key-info');
-					keyInfo.style.padding = '10px';
-					keyInfo.style.marginTop = '10px';
-					keyInfo.style.backgroundColor = 'var(--background-secondary)';
-					keyInfo.style.borderRadius = '5px';
-					
-					keyInfo.createEl('h4', { text: '公钥内容（请添加到 Git 平台）：', cls: 'setting-item-heading' });
-					
-					const keyText = keyInfo.createEl('pre', { text: publicKeyContent });
-					keyText.style.fontSize = '0.8em';
-					keyText.style.overflow = 'auto';
-					keyText.style.whiteSpace = 'pre-wrap';
-					keyText.style.wordBreak = 'break-all';
-					
-					const copyBtn = keyInfo.createEl('button', { text: '📋 复制公钥' });
-					copyBtn.style.marginTop = '10px';
-					copyBtn.onclick = () => {
-						navigator.clipboard.writeText(publicKeyContent);
-						new Notice('✅ 公钥已复制到剪贴板');
-					};
+		void (async () => {
+			const currentRemote = await this.plugin.gitManager.getRemoteUrl();
+			if (currentRemote) {
+				const info = containerEl.createDiv();
+				info.style.padding = '10px';
+				info.style.marginBottom = '12px';
+				info.style.borderRadius = '5px';
+				info.style.backgroundColor = 'var(--background-modifier-form-field)';
+				info.createEl('p', { text: t('settings.currentRemote') });
+				const code = info.createEl('code', { text: currentRemote });
+				code.style.wordBreak = 'break-all';
+				code.style.fontSize = '0.85em';
+				if (this.plugin.settings.gitRemoteUrl && currentRemote !== this.plugin.settings.gitRemoteUrl) {
+					const warn = info.createEl('p', { text: t('settings.remoteMismatch') });
+					warn.style.color = 'var(--text-warning)';
 				}
 			}
-			
-			// 添加生成新密钥选项
-			new Setting(containerEl)
-				.setName('生成新 SSH 密钥')
-				.setDesc('生成新的 SSH 密钥对用于 Git 认证')
-				.addButton(button => button
-					.setButtonText('生成密钥')
+		})();
+
+		new Setting(containerEl)
+			.setName(t('settings.remoteUrl'))
+			.setDesc(t('settings.remoteUrlDesc'))
+			.addText(text =>
+				text
+					.setPlaceholder(t('settings.remoteUrlPlaceholder'))
+					.setValue(this.plugin.settings.gitRemoteUrl)
+					.onChange(async value => {
+						this.plugin.settings.gitRemoteUrl = value.trim();
+						await this.plugin.saveSettings();
+						if (this.containsCredentials(value)) {
+							new Notice(t('settings.credentialWarningBody'), 8000);
+						}
+					})
+			)
+			.addButton(button =>
+				button
+					.setButtonText(t('settings.applyRemote'))
+					.setTooltip(t('settings.applyRemoteTooltip'))
 					.setCta()
 					.onClick(async () => {
-						new GenerateSSHKeyModal(this.app, this.plugin).open();
-					}));
-		} else {
-			// 没有 SSH 密钥，显示生成按钮
-			new Setting(containerEl)
-				.setName('生成 SSH 密钥')
-				.setDesc('生成新的 SSH 密钥对用于 Git 认证')
-				.addButton(button => button
-					.setButtonText('生成密钥')
-					.setCta()
-					.onClick(async () => {
-						new GenerateSSHKeyModal(this.app, this.plugin).open();
-					}));
+						if (!this.plugin.settings.gitRemoteUrl) {
+							new Notice(t('settings.needUrl'));
+							return;
+						}
+						try {
+							if (!(await this.plugin.gitManager.isGitRepository())) {
+								new Notice(t('settings.repoNotRepo'));
+								return;
+							}
+							await this.plugin.gitManager.addRemote(this.plugin.settings.gitRemoteUrl);
+							await this.plugin.gitManager.setBranch(this.plugin.settings.gitBranch);
+							new Notice(t('settings.remoteApplied'));
+							this.display();
+						} catch (error: unknown) {
+							const message = SafeExec.sanitizeErrorMessage(error instanceof Error ? error.message : '');
+							new Notice(t('settings.remoteFailed', { message }));
+						}
+					})
+			);
+
+		if (this.containsCredentials(this.plugin.settings.gitRemoteUrl)) {
+			const warning = containerEl.createDiv();
+			warning.style.padding = '10px';
+			warning.style.marginTop = '8px';
+			warning.style.borderRadius = '5px';
+			warning.style.backgroundColor = 'var(--background-modifier-warning)';
+			warning.createEl('strong', { text: t('settings.credentialWarningTitle') });
+			const body = warning.createEl('p', { text: t('settings.credentialWarningBody') });
+			body.style.whiteSpace = 'pre-wrap';
 		}
 
-		// SSH 连接测试
+		if (this.plugin.settings.authMethod === 'ssh' && this.plugin.settings.gitRemoteUrl.startsWith('https://')) {
+			new Setting(containerEl)
+				.setName(t('settings.convertSsh'))
+				.setDesc(t('settings.convertSshDesc'))
+				.addButton(button =>
+					button.setButtonText(t('settings.convert')).setCta().onClick(async () => {
+						const sshUrl = this.plugin.authManager.convertToSSH(this.plugin.settings.gitRemoteUrl);
+						if (!sshUrl) {
+							new Notice(t('settings.convertFailed'));
+							return;
+						}
+						this.plugin.settings.gitRemoteUrl = sshUrl;
+						await this.plugin.saveSettings();
+						new Notice(t('settings.convertDone'));
+						this.display();
+					})
+				);
+		}
+
 		new Setting(containerEl)
-			.setName('测试 SSH 连接')
-			.setDesc('测试与 Git 平台的 SSH 连接')
-			.addButton(button => button
-				.setButtonText('测试连接')
-				.onClick(async () => {
-					const host = this.plugin.authManager.detectGitHost(this.plugin.settings.gitRemoteUrl);
-					new Notice(`🔄 正在测试与 ${host} 的连接...`);
-					const success = await this.plugin.authManager.testSSHConnection(host);
-					if (success) {
-						new Notice('✅ SSH 连接成功！');
-					} else {
-						new Notice('❌ SSH 连接失败，请检查密钥配置');
-					}
-				}));
+			.setName(t('settings.branch'))
+			.setDesc(t('settings.branchDesc'))
+			.addText(text =>
+				text
+					.setPlaceholder('main')
+					.setValue(this.plugin.settings.gitBranch)
+					.onChange(async value => {
+						this.plugin.settings.gitBranch = value.trim() || 'main';
+						await this.plugin.saveSettings();
+					})
+			);
 	}
 
-	/**
-	 * 显示凭据管理器设置
-	 */
-	async displayCredentialHelperSettings(containerEl: HTMLElement): Promise<void> {
-		const status = await this.plugin.authManager.getCredentialHelperStatus();
-		
-		if (status.configured) {
+	// ---------- 自动同步 ----------
+
+	private renderAutoSyncSection(containerEl: HTMLElement): void {
+		containerEl.createEl('hr');
+		containerEl.createEl('h3', { text: t('settings.autoSyncSection') });
+
+		new Setting(containerEl)
+			.setName(t('settings.autoCommit'))
+			.setDesc(t('settings.autoCommitDesc'))
+			.addToggle(toggle =>
+				toggle.setValue(this.plugin.settings.autoCommit).onChange(async value => {
+					this.plugin.settings.autoCommit = value;
+					await this.plugin.saveSettings();
+					this.plugin.startAutoCommitWatcher();
+					this.display();
+				})
+			);
+
+		if (this.plugin.settings.autoCommit) {
 			new Setting(containerEl)
-				.setName('凭据管理器状态')
-				.setDesc(`已配置: ${status.helper}`)
-				.addText(text => {
-					text.setValue('已启用').setDisabled(true);
-					return text;
-				});
-		} else {
-			new Setting(containerEl)
-				.setName('配置凭据管理器')
-				.setDesc('自动配置 Git 凭据管理器')
-				.addButton(button => button
-					.setButtonText('配置')
-					.setCta()
-					.onClick(async () => {
-						await this.plugin.authManager.setupCredentialHelper();
-						new Notice('✅ 凭据管理器配置完成');
-						this.display();
-					}));
+				.setName(t('settings.autoCommitDelay'))
+				.setDesc(t('settings.autoCommitDelayDesc'))
+				.addSlider(slider =>
+					slider
+						.setLimits(5, 300, 5)
+						.setValue(this.plugin.settings.autoCommitDelay)
+						.setDynamicTooltip()
+						.onChange(async value => {
+							this.plugin.settings.autoCommitDelay = value;
+							await this.plugin.saveSettings();
+							this.plugin.startAutoCommitWatcher();
+						})
+				);
 		}
+
+		new Setting(containerEl)
+			.setName(t('settings.autoPush'))
+			.setDesc(t('settings.autoPushDesc'))
+			.addToggle(toggle =>
+				toggle.setValue(this.plugin.settings.autoPush).onChange(async value => {
+					this.plugin.settings.autoPush = value;
+					await this.plugin.saveSettings();
+					this.plugin.startAutoPush();
+					this.display();
+				})
+			);
+
+		if (this.plugin.settings.autoPush) {
+			new Setting(containerEl)
+				.setName(t('settings.autoInterval'))
+				.setDesc(t('settings.autoIntervalDesc'))
+				.addSlider(slider =>
+					slider
+						.setLimits(1, 120, 1)
+						.setValue(this.plugin.settings.autoSyncInterval)
+						.setDynamicTooltip()
+						.onChange(async value => {
+							this.plugin.settings.autoSyncInterval = value;
+							await this.plugin.saveSettings();
+							this.plugin.startAutoPush();
+						})
+				);
+		}
+
+		new Setting(containerEl)
+			.setName(t('settings.pullBeforePush'))
+			.setDesc(t('settings.pullBeforePushDesc'))
+			.addToggle(toggle =>
+				toggle.setValue(this.plugin.settings.pullBeforePush).onChange(async value => {
+					this.plugin.settings.pullBeforePush = value;
+					await this.plugin.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName(t('settings.pullStrategy'))
+			.setDesc(t('settings.pullStrategyDesc'))
+			.addDropdown(dropdown =>
+				dropdown
+					.addOption('merge', t('settings.pullMerge'))
+					.addOption('rebase', t('settings.pullRebase'))
+					.addOption('ff-only', t('settings.pullFfOnly'))
+					.setValue(this.plugin.settings.pullStrategy)
+					.onChange(async (value: PullStrategy) => {
+						this.plugin.settings.pullStrategy = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName(t('settings.commitTemplate'))
+			.setDesc(t('settings.commitTemplateDesc'))
+			.addText(text =>
+				text
+					.setPlaceholder('vault backup: {{date}}')
+					.setValue(this.plugin.settings.commitMessageTemplate)
+					.onChange(async value => {
+						this.plugin.settings.commitMessageTemplate = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName(t('settings.showStatusBar'))
+			.setDesc(t('settings.showStatusBarDesc'))
+			.addToggle(toggle =>
+				toggle.setValue(this.plugin.settings.showStatusBar).onChange(async value => {
+					this.plugin.settings.showStatusBar = value;
+					await this.plugin.saveSettings();
+					await this.plugin.updateStatusBar();
+				})
+			);
+	}
+
+	// ---------- 忽略规则 ----------
+
+	private renderIgnoreSection(containerEl: HTMLElement): void {
+		containerEl.createEl('hr');
+		containerEl.createEl('h3', { text: t('settings.ignoreSection') });
+		containerEl.createEl('p', { text: t('settings.ignoreDesc'), cls: 'setting-item-description' });
+
+		let value = '';
+		new Setting(containerEl)
+			.setName(t('settings.ignoreAdd'))
+			.addText(text =>
+				text.setPlaceholder(t('settings.ignoreAddPlaceholder')).onChange(input => {
+					value = input;
+				})
+			)
+			.addButton(button =>
+				button.setButtonText(t('common.apply')).onClick(async () => {
+					if (!value.trim()) return;
+					try {
+						await this.plugin.ignorePath(value.trim());
+						this.display();
+					} catch (error: unknown) {
+						const message = SafeExec.sanitizeErrorMessage(error instanceof Error ? error.message : '');
+						new Notice(t('notice.ignoreFailed', { message }));
+					}
+				})
+			)
+			.addButton(button =>
+				button.setButtonText(t('settings.ignoreApplyDefault')).setCta().onClick(async () => {
+					const result = await this.plugin.gitManager.ensureDefaultIgnoreRules();
+					new Notice(
+						result.added.length > 0
+							? t('settings.ignoreApplied')
+							: t('settings.ignoreExists')
+					);
+					this.display();
+				})
+			);
+
+		void (async () => {
+			const content = await this.plugin.gitManager.readGitignore();
+			if (!content.trim()) return;
+			const pre = containerEl.createEl('pre', { text: content });
+			pre.style.maxHeight = '180px';
+			pre.style.overflow = 'auto';
+			pre.style.fontSize = '0.8em';
+			pre.style.padding = '8px';
+			pre.style.backgroundColor = 'var(--background-secondary)';
+			pre.style.borderRadius = '5px';
+		})();
+	}
+
+	// ---------- 通知与日志 ----------
+
+	private renderNotificationSection(containerEl: HTMLElement): void {
+		containerEl.createEl('hr');
+		containerEl.createEl('h3', { text: t('settings.notificationSection') });
+
+		new Setting(containerEl)
+			.setName(t('settings.notifyOnFailure'))
+			.setDesc(t('settings.notifyOnFailureDesc'))
+			.addToggle(toggle =>
+				toggle.setValue(this.plugin.settings.notifyOnFailure).onChange(async value => {
+					this.plugin.settings.notifyOnFailure = value;
+					await this.plugin.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName(t('settings.largeFileThreshold'))
+			.setDesc(t('settings.largeFileThresholdDesc'))
+			.addSlider(slider =>
+				slider
+					.setLimits(5, 500, 5)
+					.setValue(this.plugin.settings.largeFileThresholdMB)
+					.setDynamicTooltip()
+					.onChange(async value => {
+						this.plugin.settings.largeFileThresholdMB = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		containerEl.createEl('h3', { text: t('settings.logSection') });
+		containerEl.createEl('p', { text: t('settings.logDesc'), cls: 'setting-item-description' });
+
+		const logDiv = containerEl.createDiv();
+		logDiv.style.maxHeight = '160px';
+		logDiv.style.overflow = 'auto';
+		logDiv.style.fontSize = '0.8em';
+		logDiv.style.fontFamily = 'var(--font-monospace)';
+		logDiv.style.padding = '8px';
+		logDiv.style.backgroundColor = 'var(--background-secondary)';
+		logDiv.style.borderRadius = '5px';
+
+		const renderLog = () => {
+			logDiv.empty();
+			const entries = this.plugin.getLogEntries();
+			if (entries.length === 0) {
+				logDiv.createEl('p', { text: t('common.none') });
+				return;
+			}
+			for (const entry of entries) {
+				logDiv.createEl('div', {
+					text: `${entry.time}  ${entry.operation}  ${entry.status}${entry.detail ? '  ' + entry.detail : ''}`,
+				});
+			}
+		};
+		renderLog();
+
+		new Setting(containerEl)
+			.addButton(button =>
+				button.setButtonText(t('settings.logExport')).setCta().onClick(async () => {
+					await this.plugin.exportDiagnostics();
+				})
+			)
+			.addButton(button =>
+				button.setButtonText(t('settings.logClear')).onClick(() => {
+					this.plugin.clearLog();
+					renderLog();
+				})
+			)
+			.addButton(button =>
+				button.setButtonText(t('common.refresh')).onClick(() => renderLog())
+			);
+	}
+
+	// ---------- 语言 ----------
+
+	private renderLanguageSection(containerEl: HTMLElement): void {
+		containerEl.createEl('hr');
+
+		new Setting(containerEl)
+			.setName(t('settings.language'))
+			.setDesc(t('settings.languageDesc'))
+			.addDropdown(dropdown =>
+				dropdown
+					.addOption('auto', t('settings.languageAuto'))
+					.addOption('zh', '中文')
+					.addOption('en', 'English')
+					.setValue(this.plugin.settings.language)
+					.onChange(async value => {
+						this.plugin.settings.language = value as 'auto' | LocaleCode;
+						await this.plugin.saveSettings();
+						if (value === 'auto') {
+							setLocale(detectLocale(window.localStorage.getItem('language')));
+						} else {
+							setLocale(value as LocaleCode);
+						}
+						this.display();
+					})
+			);
 	}
 }
 
-/**
- * 生成 SSH 密钥模态框
- */
+/** 生成 SSH 密钥 */
 class GenerateSSHKeyModal extends Modal {
-	plugin: GitSyncPlugin;
-	email: string = '';
-	keyType: 'ed25519' | 'rsa' = 'ed25519';
+	private plugin: GitSyncPlugin;
+	private email = '';
+	private keyType: 'ed25519' | 'rsa' = 'ed25519';
 
 	constructor(app: App, plugin: GitSyncPlugin) {
 		super(app);
 		this.plugin = plugin;
 	}
 
-	onOpen() {
+	onOpen(): void {
 		const { contentEl } = this;
 		contentEl.empty();
+		contentEl.createEl('h2', { text: t('auth.keyModalTitle') });
 
-		contentEl.createEl('h2', { text: '🔑 生成 SSH 密钥' });
-
-		// 邮箱输入
 		new Setting(contentEl)
-			.setName('邮箱地址')
-			.setDesc('用于标识密钥的邮箱（建议使用 Git 平台注册邮箱）')
-			.addText(text => text
-				.setPlaceholder('your@email.com')
-				.onChange((value) => {
-					this.email = value;
-				}));
+			.setName(t('auth.keyEmail'))
+			.setDesc(t('auth.keyEmailDesc'))
+			.addText(text =>
+				text.setPlaceholder('your@email.com').onChange(value => {
+					this.email = value.trim();
+				})
+			);
 
-		// 密钥类型选择
 		new Setting(contentEl)
-			.setName('密钥类型')
-			.setDesc('Ed25519 更安全且密钥更短，推荐；RSA 兼容性更好')
-			.addDropdown(dropdown => dropdown
-				.addOption('ed25519', 'Ed25519（推荐）')
-				.addOption('rsa', 'RSA（4096位）')
-				.setValue(this.keyType)
-				.onChange((value: 'ed25519' | 'rsa') => {
-					this.keyType = value;
-				}));
+			.setName(t('auth.keyType'))
+			.setDesc(t('auth.keyTypeDesc'))
+			.addDropdown(dropdown =>
+				dropdown
+					.addOption('ed25519', t('auth.keyTypeEd25519'))
+					.addOption('rsa', t('auth.keyTypeRsa'))
+					.setValue(this.keyType)
+					.onChange((value: 'ed25519' | 'rsa') => {
+						this.keyType = value;
+					})
+			);
 
-		// 生成按钮
-		const buttonContainer = contentEl.createDiv();
-		buttonContainer.style.display = 'flex';
-		buttonContainer.style.gap = '10px';
-		buttonContainer.style.marginTop = '20px';
+		const buttons = contentEl.createDiv();
+		buttons.style.display = 'flex';
+		buttons.style.gap = '10px';
+		buttons.style.marginTop = '16px';
 
-		const cancelBtn = buttonContainer.createEl('button', { text: '取消' });
-		cancelBtn.onclick = () => this.close();
+		const cancel = buttons.createEl('button', { text: t('common.cancel') });
+		cancel.onclick = () => this.close();
 
-		const generateBtn = buttonContainer.createEl('button', { text: '生成密钥' });
-		generateBtn.classList.add('mod-cta');
-		generateBtn.onclick = async () => {
+		const generate = buttons.createEl('button', { text: t('auth.generateBtn') });
+		generate.classList.add('mod-cta');
+		generate.onclick = async () => {
 			if (!this.email) {
-				new Notice('❌ 请输入邮箱地址');
+				new Notice(t('auth.needEmail'));
 				return;
 			}
-
 			try {
 				const keyName = await this.plugin.authManager.generateSSHKey(this.email, this.keyType);
-				new Notice('✅ SSH 密钥生成成功');
-				
-				// 显示公钥
+				this.plugin.settings.sshKeyName = keyName;
+				await this.plugin.saveSettings();
+				await this.plugin.applyAuthSettings();
+
 				const publicKey = await this.plugin.authManager.getSSHPublicKey(keyName);
+				contentEl.empty();
+				contentEl.createEl('h2', { text: t('auth.keyGenerated') });
+				contentEl.createEl('p', { text: t('auth.keyGeneratedHint') });
 				if (publicKey) {
-					contentEl.empty();
-					contentEl.createEl('h2', { text: '✅ 密钥生成成功' });
-					
-					contentEl.createEl('p', { text: '请将以下公钥添加到你的 Git 平台（GitHub/GitLab等）：' });
-					
-					const keyText = contentEl.createEl('pre', { text: publicKey });
-					keyText.style.fontSize = '0.8em';
-					keyText.style.overflow = 'auto';
-					keyText.style.whiteSpace = 'pre-wrap';
-					keyText.style.wordBreak = 'break-all';
-					
-					const copyBtn = contentEl.createEl('button', { text: '📋 复制公钥' });
-					copyBtn.style.marginTop = '10px';
-					copyBtn.onclick = () => {
-						navigator.clipboard.writeText(publicKey);
-						new Notice('✅ 公钥已复制');
-					};
-					
-					const closeBtn = contentEl.createEl('button', { text: '关闭' });
-					closeBtn.style.marginTop = '10px';
-					closeBtn.style.marginLeft = '10px';
-					closeBtn.onclick = () => {
-						this.close();
-						new Notice('请重新打开设置页面查看最新状态');
+					const pre = contentEl.createEl('pre', { text: publicKey });
+					pre.style.fontSize = '0.8em';
+					pre.style.whiteSpace = 'pre-wrap';
+					pre.style.wordBreak = 'break-all';
+					const copy = contentEl.createEl('button', { text: t('auth.copyPublicKey') });
+					copy.onclick = async () => {
+						await navigator.clipboard.writeText(publicKey);
+						new Notice(t('auth.publicKeyCopied'));
 					};
 				}
-			} catch (error: any) {
-				new Notice('❌ 生成失败: ' + error.message);
+				const close = contentEl.createEl('button', { text: t('common.close') });
+				close.style.marginLeft = '10px';
+				close.onclick = () => {
+					this.close();
+					new Notice(t('auth.keyReopen'));
+				};
+			} catch (error: unknown) {
+				const message = SafeExec.sanitizeErrorMessage(error instanceof Error ? error.message : '');
+				new Notice(t('auth.keyFailed', { message }));
 			}
 		};
 	}
 
-	onClose() {
-		const { contentEl } = this;
-		contentEl.empty();
+	onClose(): void {
+		this.contentEl.empty();
 	}
 }
+
