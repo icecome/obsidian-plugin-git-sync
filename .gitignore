@@ -26,3 +26,6 @@ Thumbs.db
 .temp/
 
 dist/
+
+# 测试构建产物
+tests/.build/
