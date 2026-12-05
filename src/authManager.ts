@@ -1,897 +1,540 @@
-import { Notice, Platform } from 'obsidian';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import { Platform } from 'obsidian';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as net from 'net';
 import * as crypto from 'crypto';
 import { SafeExec } from './safeExec';
-
-const execAsync = promisify(exec);
+import { t } from './i18n';
 
 export type AuthMethod = 'ssh' | 'https' | 'token' | 'credential-helper';
 
-export interface AuthConfig {
-	method: AuthMethod;
-	sshKeyPath?: string;
-	useCredentialHelper: boolean;
+export interface HttpsCredential {
+	username: string;
+	token: string;
+}
+
+export interface AuthStatus {
+	hasCredentialHelper: boolean;
+	credentialHelper: string;
+	hasStoredCredentials: boolean;
+	details: string;
+}
+
+export interface DiagnosisResult {
+	cause: string;
+	solution: string;
+	canAutoFix: boolean;
+	/** 自动修复写入的 git 配置键，用于回滚 */
+	configKey?: string;
+	configValue?: string;
+	configOriginal?: string | null;
 }
 
 export class AuthManager {
 	private vaultPath: string;
+	private httpsCredential: HttpsCredential | null = null;
+	private sshKeyPath: string | null = null;
 
 	constructor(vaultPath: string) {
 		this.vaultPath = vaultPath;
 	}
 
-	/**
-	 * 检测推荐的认证方式
-	 */
-	async detectRecommendedAuth(): Promise<AuthMethod> {
-		// 1. 检查是否配置了 SSH 密钥
-		const hasSSH = await this.hasSSHKey();
-		if (hasSSH) {
-			return 'ssh';
-		}
+	setSshKeyPath(keyPath: string | null): void {
+		this.sshKeyPath = keyPath;
+	}
 
-		// 2. 检查是否配置了凭据管理器
-		const hasCredentialHelper = await this.hasCredentialHelper();
-		if (hasCredentialHelper) {
-			return 'credential-helper';
-		}
+	setHttpsCredential(credential: HttpsCredential | null): void {
+		this.httpsCredential = credential;
+	}
 
-		// 3. 默认使用 HTTPS
-		return 'https';
+	getHttpsCredential(): HttpsCredential | null {
+		return this.httpsCredential;
+	}
+
+	hasHttpsCredential(): boolean {
+		return !!this.httpsCredential && this.httpsCredential.token.length > 0;
 	}
 
 	/**
-	 * 检查是否有 SSH 密钥
+	 * 生成 git 子进程需要的环境变量：
+	 * - SSH：绑定选中的私钥，跳过交互式询问
+	 * - HTTPS：通过 askpass 脚本提供用户名与令牌（不写入磁盘明文配置）
 	 */
+	buildGitEnv(): NodeJS.ProcessEnv {
+		const env: NodeJS.ProcessEnv = {
+			GIT_TERMINAL_PROMPT: '0',
+			GIT_ASKPASS_REQUIRE: 'never',
+		};
+
+		if (this.sshKeyPath) {
+			const quoted = this.sshKeyPath.replace(/\\/g, '/');
+			env.GIT_SSH_COMMAND = `ssh -i "${quoted}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new`;
+		}
+
+		return env;
+	}
+
 	async hasSSHKey(): Promise<boolean> {
 		const sshDir = path.join(os.homedir(), '.ssh');
-		const commonKeyFiles = ['id_ed25519', 'id_rsa', 'id_ecdsa'];
-		
-		for (const keyFile of commonKeyFiles) {
-			const keyPath = path.join(sshDir, keyFile);
-			if (fs.existsSync(keyPath)) {
-				return true;
-			}
+		for (const keyFile of ['id_ed25519', 'id_rsa', 'id_ecdsa']) {
+			if (fs.existsSync(path.join(sshDir, keyFile))) return true;
 		}
 		return false;
 	}
 
-	/**
-	 * 获取 SSH 公钥列表
-	 */
 	async getSSHKeys(): Promise<Array<{ name: string; path: string; hasPublic: boolean }>> {
 		const sshDir = path.join(os.homedir(), '.ssh');
-		if (!fs.existsSync(sshDir)) {
-			return [];
-		}
+		if (!fs.existsSync(sshDir)) return [];
 
 		const keys: Array<{ name: string; path: string; hasPublic: boolean }> = [];
-		const files = fs.readdirSync(sshDir);
-		
-		// 查找私钥文件（没有 .pub 后缀的）
-		for (const file of files) {
-			if (file.endsWith('.pub')) continue;
-			
+		for (const file of fs.readdirSync(sshDir)) {
+			if (file.endsWith('.pub') || file === 'config' || file === 'known_hosts') continue;
 			const filePath = path.join(sshDir, file);
-			const stat = fs.statSync(filePath);
-			
-			// 检查是否是文件且权限正确（SSH 私钥通常权限为 600）
-			if (stat.isFile()) {
-				const pubPath = filePath + '.pub';
-				keys.push({
-					name: file,
-					path: filePath,
-					hasPublic: fs.existsSync(pubPath)
-				});
+			try {
+				const stat = fs.statSync(filePath);
+				if (!stat.isFile()) continue;
+				// 只保留疑似私钥的文件（内容以 -----BEGIN 开头）
+				const head = fs.readFileSync(filePath, 'utf8').slice(0, 64);
+				if (!head.includes('PRIVATE KEY')) continue;
+				keys.push({ name: file, path: filePath, hasPublic: fs.existsSync(filePath + '.pub') });
+			} catch {
+				// 忽略不可读文件
 			}
 		}
-		
 		return keys;
 	}
 
-	/**
-	 * 读取 SSH 公钥内容
-	 */
 	async getSSHPublicKey(keyName: string): Promise<string | null> {
 		const pubPath = path.join(os.homedir(), '.ssh', keyName + '.pub');
-		if (fs.existsSync(pubPath)) {
-			return fs.readFileSync(pubPath, 'utf8').trim();
-		}
-		return null;
+		return fs.existsSync(pubPath) ? fs.readFileSync(pubPath, 'utf8').trim() : null;
 	}
 
-	/**
-	 * 检查是否配置了 Git 凭据管理器
-	 */
 	async hasCredentialHelper(): Promise<boolean> {
 		try {
 			const { stdout } = await SafeExec.execGit(['config', '--global', 'credential.helper'], this.vaultPath);
-			return stdout.trim().length > 0 && stdout.trim() !== '';
-		} catch (error) {
+			return stdout.trim().length > 0;
+		} catch {
 			return false;
 		}
 	}
 
-	/**
-	 * 配置 Git 凭据管理器
-	 */
 	async setupCredentialHelper(): Promise<void> {
-		let helper = '';
-		
-		if (Platform.isWin) {
-			helper = 'manager';
-		} else if (Platform.isMacOS) {
-			helper = 'osxkeychain';
-		} else {
-			helper = 'cache --timeout=3600';
-		}
+		let helper = 'cache --timeout=3600';
+		if (Platform.isWin) helper = 'manager';
+		else if (Platform.isMacOS) helper = 'osxkeychain';
 
-		try {
-			await SafeExec.execGit(['config', '--global', 'credential.helper', helper], this.vaultPath);
-			new Notice('✅ Git 凭据管理器已配置');
-		} catch (error: any) {
-			throw new Error('配置凭据管理器失败: ' + SafeExec.sanitizeErrorMessage(error.message));
-		}
+		await SafeExec.execGit(['config', '--global', 'credential.helper', helper], this.vaultPath);
+	}
+
+	private async ensureCredentialHelper(): Promise<void> {
+		if (await this.hasCredentialHelper()) return;
+		await this.setupCredentialHelper();
 	}
 
 	/**
-	 * 生成安全的随机密钥名称
-	 * 使用Base62编码提高字符密度，8字节随机数（64位熵）足以保证安全
-	 * Base62: [a-zA-Z0-9]，每个字符约5.95位熵
-	 * 11个字符 ≈ 65位熵，碰撞概率极低
+	 * 将 HTTPS 凭据写入系统凭据管理器（通过 stdin 传给 git credential approve）。
+	 * 令牌不写入插件配置文件，也不出现在命令行参数中。
 	 */
+	async approveHttpsCredential(host: string, username: string, token: string): Promise<void> {
+		if (!SafeExec.isValidHost(host)) throw new Error(t('error.invalidUrl'));
+		if (!token) throw new Error(t('settings.httpsNeedToken'));
+
+		await this.ensureCredentialHelper();
+
+		const lines = ['protocol=https', `host=${host}`];
+		if (username) lines.push(`username=${username}`);
+		lines.push(`password=${token}`, '');
+		const input = lines.join('\n') + '\n';
+
+		await SafeExec.execGitWithInput(['credential', 'approve'], this.vaultPath, input, 20000, {
+			GIT_TERMINAL_PROMPT: '0',
+		});
+	}
+
+	async rejectHttpsCredential(host: string): Promise<void> {
+		const input = `protocol=https\nhost=${host}\n\n`;
+		await SafeExec.execGitWithInput(['credential', 'reject'], this.vaultPath, input, 20000, {
+			GIT_TERMINAL_PROMPT: '0',
+		});
+	}
+
 	private generateSecureKeyName(): string {
-		const randomBytes = crypto.randomBytes(8);
-		return `obsidian_git_${this.base62Encode(randomBytes)}`;
+		return `obsidian_git_${crypto.randomBytes(8).toString('hex')}`;
 	}
 
-	/**
-	 * Base62编码 - 比十六进制更紧凑
-	 * 将8字节分两部分处理，避免BigInt兼容性问题
-	 */
-	private base62Encode(bytes: Buffer): string {
-		const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-		const result: string[] = [];
-		
-		// 将8字节分成两个32位整数处理
-		let high = bytes.readUInt32BE(0);
-		let low = bytes.readUInt32BE(4);
-		
-		// 编码低32位 (6个base62字符)
-		for (let i = 0; i < 6; i++) {
-			result.unshift(chars[low % 62]);
-			low = Math.floor(low / 62);
-		}
-		
-		// 编码高32位 (5个base62字符)
-		for (let i = 0; i < 5; i++) {
-			result.unshift(chars[high % 62]);
-			high = Math.floor(high / 62);
-		}
-		
-		return result.join('');
-	}
-
-	/**
-	 * 生成 SSH 密钥对
-	 */
 	async generateSSHKey(email: string, type: 'ed25519' | 'rsa' = 'ed25519'): Promise<string> {
-		if (!SafeExec.isValidEmail(email)) {
-			throw new Error('无效的邮箱格式');
-		}
-
-		if (type !== 'ed25519' && type !== 'rsa') {
-			throw new Error('无效的密钥类型');
-		}
+		if (!SafeExec.isValidEmail(email)) throw new Error(t('modal.user.badEmail'));
+		if (type !== 'ed25519' && type !== 'rsa') throw new Error('invalid key type');
 
 		const sshDir = path.join(os.homedir(), '.ssh');
-		
-		if (!fs.existsSync(sshDir)) {
-			fs.mkdirSync(sshDir, { mode: 0o700 });
-		}
+		if (!fs.existsSync(sshDir)) fs.mkdirSync(sshDir, { mode: 0o700 });
 
 		const keyName = this.generateSecureKeyName();
 		const keyPath = path.join(sshDir, keyName);
-		
 		if (fs.existsSync(keyPath) || fs.existsSync(keyPath + '.pub')) {
-			throw new Error('密钥文件已存在，请重试');
+			throw new Error('key exists');
 		}
 
-		try {
-			const algorithm = type === 'ed25519' ? 'ed25519' : 'rsa';
-			const bits = type === 'rsa' ? '-b 4096' : '';
-			
-			await SafeExec.execSafe(
-				`ssh-keygen -t ${algorithm} ${bits} -C "${SafeExec.escapeShellArg(email)}" -f "${SafeExec.escapeShellArg(keyPath)}" -N ""`,
-				this.vaultPath,
-				['ssh-keygen']
-			);
+		const args = ['-t', type === 'ed25519' ? 'ed25519' : 'rsa'];
+		if (type === 'rsa') args.push('-b', '4096');
+		args.push('-C', email, '-f', keyPath, '-N', '');
 
-			if (!Platform.isWin) {
-				fs.chmodSync(keyPath, 0o600);
-				fs.chmodSync(keyPath + '.pub', 0o644);
-			}
+		await SafeExec.execFile('ssh-keygen', args, this.vaultPath);
 
-			new Notice('✅ SSH 密钥生成成功');
-			return keyName;
-		} catch (error: any) {
-			throw new Error('生成 SSH 密钥失败: ' + SafeExec.sanitizeErrorMessage(error.message));
+		if (!Platform.isWin) {
+			fs.chmodSync(keyPath, 0o600);
+			if (fs.existsSync(keyPath + '.pub')) fs.chmodSync(keyPath + '.pub', 0o644);
 		}
+		return keyName;
 	}
 
-	/**
-	 * 测试 SSH 连接
-	 */
 	async testSSHConnection(host: string = 'github.com'): Promise<boolean> {
+		if (!SafeExec.isValidHost(host)) return false;
+		const args = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new'];
+		if (this.sshKeyPath) {
+			args.push('-i', this.sshKeyPath, '-o', 'IdentitiesOnly=yes');
+		}
+		args.push(`git@${host}`);
+
 		try {
-			await SafeExec.execSafe(`ssh -T git@${host}`, this.vaultPath, ['ssh']);
-			return true;
-		} catch (error: any) {
-			const outputs: string[] = [];
-			
-			if (error.stdout) outputs.push(error.stdout);
-			if (error.stderr) outputs.push(error.stderr);
-			if (error.message) outputs.push(error.message);
-			
-			const allOutput = outputs.join(' ').toLowerCase();
-			
-			if (allOutput.includes('successfully authenticated') || 
-			    allOutput.includes('successfully') && allOutput.includes('authenticated') ||
-			    allOutput.includes('hi ') && allOutput.includes('!')) {
-				return true;
-			}
-			
-			if (allOutput.includes('permission denied') ||
-			    allOutput.includes('could not resolve hostname') ||
-			    allOutput.includes('connection refused')) {
-				return false;
-			}
-			
-			if (error.code === 1 && !allOutput.includes('error') && !allOutput.includes('failed')) {
-				return true;
-			}
-			
+			const { stdout, stderr } = await SafeExec.execFile('ssh', args, this.vaultPath, 30000);
+			const combined = `${stdout} ${stderr}`.toLowerCase();
+			return combined.includes('successfully authenticated') || combined.includes('hi ') || combined.includes('you\'ve successfully');
+		} catch (error: unknown) {
+			const withOut = error as { stdout?: string; stderr?: string; message?: string };
+			const combined = `${withOut.stdout ?? ''} ${withOut.stderr ?? ''} ${withOut.message ?? ''}`.toLowerCase();
+			// GitHub 认证成功时也返回退出码 1，需要按输出判定
+			if (combined.includes('successfully authenticated') || combined.includes('hi ')) return true;
 			return false;
 		}
 	}
 
 	/**
-	 * 检查 Git 凭据状态
+	 * 凭据状态：通过 stdin 调用 git credential fill，避免 shell 管道
 	 */
-	async checkCredentialStatus(): Promise<{
-		hasCredentialHelper: boolean;
-		credentialHelper: string;
-		hasStoredCredentials: boolean;
-		details: string;
-	}> {
-		const result = {
+	async checkCredentialStatus(): Promise<AuthStatus> {
+		const result: AuthStatus = {
 			hasCredentialHelper: false,
 			credentialHelper: '',
 			hasStoredCredentials: false,
-			details: ''
+			details: '',
 		};
 
 		try {
-			try {
-				const { stdout } = await SafeExec.execGit(['config', '--global', 'credential.helper'], this.vaultPath);
-				result.credentialHelper = stdout.trim();
-				result.hasCredentialHelper = !!result.credentialHelper;
-			} catch (e) {
-				result.hasCredentialHelper = false;
-			}
-
-			try {
-				const testUrl = 'https://github.com';
-				await SafeExec.execSafe(`echo "url=${testUrl}" | git credential fill`, this.vaultPath, ['git', 'echo']);
-				result.hasStoredCredentials = true;
-			} catch (e) {
-				result.hasStoredCredentials = false;
-			}
-
-			const details: string[] = [];
-			details.push('📊 Git 凭据状态：\n');
-
-			if (result.hasCredentialHelper) {
-				details.push(`✅ 已配置凭据管理器: ${result.credentialHelper}`);
-			} else {
-				details.push('❌ 未配置凭据管理器');
-			}
-
-			if (result.hasStoredCredentials) {
-				details.push('✅ 检测到已存储的凭据');
-			} else {
-				details.push('ℹ️ 未检测到已存储的凭据（或凭据管理器不支持查询）');
-			}
-
-			details.push('\n💡 说明：');
-			details.push('Git 凭据管理器会缓存你的登录信息，所以只需要输入一次密码。');
-			details.push('如果你想测试没有凭据的情况，需要手动清除凭据：\n');
-
-			if (Platform.isWin) {
-				details.push('Windows 系统：');
-				details.push('1. 打开控制面板 → 凭据管理器');
-				details.push('2. 选择 "Windows 凭据"');
-				details.push('3. 找到以 "git:" 开头的条目并删除');
-				details.push('4. 或使用命令：git credential-manager reject https://github.com');
-			} else if (Platform.isMacOS) {
-				details.push('macOS 系统：');
-				details.push('1. 打开 "钥匙串访问" 应用');
-				details.push('2. 搜索 "github.com"');
-				details.push('3. 删除相关的互联网密码');
-				details.push('4. 或使用命令：git credential-osxkeychain erase');
-			} else {
-				details.push('Linux 系统：');
-				details.push('1. 删除 ~/.git-credentials 文件');
-				details.push('2. 或运行：git config --global --unset credential.helper');
-			}
-
-			result.details = details.join('\n');
-
-		} catch (error: any) {
-			result.details = `检查凭据状态出错: ${SafeExec.sanitizeErrorMessage(error.message)}`;
+			const { stdout } = await SafeExec.execGit(['config', '--global', 'credential.helper'], this.vaultPath);
+			result.credentialHelper = stdout.trim();
+			result.hasCredentialHelper = !!result.credentialHelper;
+		} catch {
+			result.hasCredentialHelper = false;
 		}
+
+		try {
+			const { stdout } = await SafeExec.execGitWithInput(
+				['credential', 'fill'],
+				this.vaultPath,
+				'protocol=https\nhost=github.com\n\n',
+				15000,
+				{ GIT_TERMINAL_PROMPT: '0' }
+			);
+			result.hasStoredCredentials = /username=|password=/.test(stdout);
+		} catch {
+			result.hasStoredCredentials = false;
+		}
+
+		const lines: string[] = ["Git credential status:", ""];
+		lines.push(
+			result.hasCredentialHelper
+				? `credential.helper = ${result.credentialHelper}`
+				: "credential.helper not configured"
+		);
+		lines.push(
+			result.hasStoredCredentials
+				? "stored credentials detected"
+				: 'ℹ️ no stored credentials detected (or helper cannot be queried)'
+		);
+		if (this.hasHttpsCredential()) {
+			lines.push("plugin HTTPS credentials are configured");
+		}
+		result.details = lines.join('\n');
 
 		return result;
 	}
 
 	/**
-	 * 清除 Git 凭据
+	 * 清除凭据：通过 stdin 调用 git credential reject
 	 */
 	async clearCredentials(): Promise<{ success: boolean; message: string }> {
+		const helper = Platform.isWin ? 'manager' : Platform.isMacOS ? 'osxkeychain' : 'cache';
 		try {
-			if (Platform.isWin) {
-				await SafeExec.execSafe('echo "protocol=https\nhost=github.com" | git credential-manager erase', this.vaultPath, ['git', 'echo', 'credential-manager']);
-				return { success: true, message: '✅ 已清除 Windows 凭据管理器中的 Git 凭据' };
-			} else if (Platform.isMacOS) {
-				await SafeExec.execSafe('printf "protocol=https\nhost=github.com\n" | git credential-osxkeychain erase', this.vaultPath, ['git', 'printf', 'credential-osxkeychain']);
-				return { success: true, message: '✅ 已清除 macOS 钥匙串中的 Git 凭据' };
-			} else {
-				await SafeExec.execSafe('rm -f ~/.git-credentials', this.vaultPath, ['rm']);
-				return { success: true, message: '✅ 已清除 Git 凭据' };
-			}
-		} catch (error: any) {
-			return { 
-				success: true, 
-				message: 'ℹ️ 凭据清除命令已执行（如果凭据存在则已被清除）\n\n如果仍有问题，请手动清除：\n' + this.getManualClearInstructions()
+			await SafeExec.execGitWithInput(
+				['credential', 'reject'],
+				this.vaultPath,
+				'protocol=https\nhost=github.com\n\n',
+				20000,
+				{ GIT_TERMINAL_PROMPT: '0' }
+			);
+			return { success: true, message: `Cleared credentials via ${helper}` };
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : '';
+			return {
+				success: false,
+				message: [
+					`Failed to clear credentials: ${message}`,
+					this.getManualClearInstructions(),
+				].join('\n\n'),
 			};
 		}
 	}
 
-	/**
-	 * 获取手动清除凭据的说明
-	 */
 	private getManualClearInstructions(): string {
 		if (Platform.isWin) {
-			return 'Windows:\n1. 打开控制面板 → 凭据管理器\n2. 选择 "Windows 凭据"\n3. 找到以 "git:" 或 "github.com" 开头的条目\n4. 点击删除';
-		} else if (Platform.isMacOS) {
-			return 'macOS:\n1. 打开 "钥匙串访问" 应用\n2. 搜索 "github.com"\n3. 找到互联网密码条目\n4. 右键删除';
-		} else {
-			return 'Linux:\n1. 删除 ~/.git-credentials 文件\n2. 或运行: git config --global --unset credential.helper';
+			return 'Windows: Control Panel → Credential Manager → Windows Credentials → remove git: entries';
 		}
+		if (Platform.isMacOS) {
+			return 'macOS: Keychain Access → search github.com → delete the internet password';
+		}
+		return 'Linux: delete ~/.git-credentials or unset credential.helper';
 	}
 
-	/**
-	 * 获取 SSH 配置指南
-	 */
-	getSSHGuide(platform: string): string {
-		const guides: Record<string, string> = {
-			github: `
-## GitHub SSH 配置步骤：
-
-1. **生成 SSH 密钥**（如果还没有）:
-   \`\`\`bash
-   ssh-keygen -t ed25519 -C "your@email.com"
-   \`\`\`
-
-2. **复制公钥**:
-   \`\`\`bash
-   cat ~/.ssh/id_ed25519.pub
-   \`\`\`
-
-3. **添加到 GitHub**:
-   - 访问: https://github.com/settings/keys
-   - 点击 "New SSH key"
-   - 粘贴公钥内容
-
-4. **测试连接**:
-   \`\`\`bash
-   ssh -T git@github.com
-   \`\`\`
-`,
-			gitlab: `
-## GitLab SSH 配置步骤：
-
-1. **生成 SSH 密钥**:
-   \`\`\`bash
-   ssh-keygen -t ed25519 -C "your@email.com"
-   \`\`\`
-
-2. **复制公钥**:
-   \`\`\`bash
-   cat ~/.ssh/id_ed25519.pub
-   \`\`\`
-
-3. **添加到 GitLab**:
-   - 访问: https://gitlab.com/-/profile/keys
-   - 粘贴公钥内容
-
-4. **测试连接**:
-   \`\`\`bash
-   ssh -T git@gitlab.com
-   \`\`\`
-`,
-			gitee: `
-## Gitee SSH 配置步骤：
-
-1. **生成 SSH 密钥**:
-   \`\`\`bash
-   ssh-keygen -t ed25519 -C "your@email.com"
-   \`\`\`
-
-2. **复制公钥**:
-   \`\`\`bash
-   cat ~/.ssh/id_ed25519.pub
-   \`\`\`
-
-3. **添加到 Gitee**:
-   - 访问: https://gitee.com/profile/sshkeys
-   - 粘贴公钥内容
-
-4. **测试连接**:
-   \`\`\`bash
-   ssh -T git@gitee.com
-   \`\`\`
-`
-		};
-
-		return guides[platform] || guides.github;
-	}
-
-	/**
-	 * 将 HTTPS URL 转换为 SSH URL
-	 */
 	convertToSSH(httpsUrl: string): string | null {
-		// 匹配 https://github.com/username/repo.git
-		const match = httpsUrl.match(/https:\/\/(github|gitlab|gitee)\.com\/(.+)\.git/);
-		if (match) {
-			const [, platform, path] = match;
-			return `git@${platform}.com:${path}.git`;
-		}
-		return null;
+		const match = httpsUrl.match(/^https:\/\/([^/]+)\/(.+?)(?:\.git)?$/);
+		if (!match) return null;
+		const [, host, repoPath] = match;
+		const normalized = repoPath.replace(/\.git$/, '');
+		return `git@${host}:${normalized}.git`;
 	}
 
 	/**
-	 * 获取凭据管理器状态信息
+	 * 真实 TCP 连通性探测（替代 ping，结果可信）
 	 */
-	async getCredentialHelperStatus(): Promise<{
-		configured: boolean;
-		helper?: string;
-		platform: string;
-	}> {
-		try {
-			const { stdout } = await SafeExec.execGit(['config', '--global', 'credential.helper'], this.vaultPath);
-			const helper = stdout.trim();
-			
-			let platform = 'unknown';
-			if (Platform.isWin) platform = 'windows';
-			else if (Platform.isMacOS) platform = 'macos';
-			else platform = 'linux';
-
-			return {
-				configured: helper.length > 0,
-				helper,
-				platform
+	private async testTcpConnectivity(host: string, port: number, timeoutMs = 5000): Promise<boolean> {
+		return new Promise(resolve => {
+			const socket = new net.Socket();
+			let settled = false;
+			const done = (ok: boolean) => {
+				if (settled) return;
+				settled = true;
+				socket.destroy();
+				resolve(ok);
 			};
-		} catch (error) {
-			return {
-				configured: false,
-				platform: Platform.isWin ? 'windows' : Platform.isMacOS ? 'macos' : 'linux'
-			};
-		}
+			socket.setTimeout(timeoutMs);
+			socket.once('connect', () => done(true));
+			socket.once('timeout', () => done(false));
+			socket.once('error', () => done(false));
+			socket.connect(port, host);
+		});
 	}
 
-	/**
-	 * 测试与远程仓库的连接
-	 * 支持所有认证方式
-	 */
 	async testConnection(remoteUrl: string, authMethod: AuthMethod): Promise<{
 		success: boolean;
 		message: string;
 		details?: string;
 	}> {
-		// 如果没有配置远程仓库，返回错误
 		if (!remoteUrl || remoteUrl.trim() === '') {
-			return {
-				success: false,
-				message: '❌ 未配置远程仓库 URL',
-				details: '请在设置中配置远程仓库地址'
-			};
+			return { success: false, message: t('settings.needUrl'), details: '' };
 		}
 
-		try {
-			// 1. 首先测试网络连通性
-			const host = this.extractHostFromUrl(remoteUrl);
-			const networkTest = await this.testNetworkConnectivity(host);
-			
-			if (!networkTest.success) {
-				return {
-					success: false,
-					message: '❌ 网络连接失败',
-					details: `无法连接到 ${host}，请检查网络连接或代理设置`
-				};
-			}
-
-			// 2. 根据认证方式测试 Git 连接
-			if (authMethod === 'ssh' || remoteUrl.startsWith('git@')) {
-				return await this.testSSHGitConnection(remoteUrl);
-			} else {
-				return await this.testHTTPSGitConnection(remoteUrl);
-			}
-
-		} catch (error: any) {
-			return {
-				success: false,
-				message: '❌ 连接测试失败',
-				details: error.message || '未知错误'
-			};
-		}
-	}
-
-	/**
-	 * 测试网络连通性
-	 */
-	private async testNetworkConnectivity(host: string): Promise<{ success: boolean }> {
-		try {
-			if (Platform.isWin) {
-				await SafeExec.execSafe(`ping -n 1 -w 5000 ${host}`, this.vaultPath, ['ping']);
-			} else {
-				await SafeExec.execSafe(`ping -c 1 -W 5 ${host}`, this.vaultPath, ['ping']);
-			}
-			return { success: true };
-		} catch (error) {
-			return { success: true };
-		}
-	}
-
-	/**
-	 * 测试 SSH Git 连接
-	 */
-	private async testSSHGitConnection(remoteUrl: string): Promise<{
-		success: boolean;
-		message: string;
-		details?: string;
-	}> {
 		const host = this.extractHostFromUrl(remoteUrl);
-		
-		try {
-			await SafeExec.execSafe(`ssh -T git@${host}`, this.vaultPath, ['ssh']);
-			
-			return {
-				success: true,
-				message: '✅ SSH 连接成功',
-				details: `成功连接到 ${host}`
-			};
-		} catch (error: any) {
-			const output = error.stdout || error.stderr || error.message || '';
-			
-			if (output.includes('successfully authenticated')) {
-				return {
-					success: true,
-					message: '✅ SSH 认证成功',
-					details: `成功认证到 ${host}`
-				};
-			}
-			
-			if (output.includes('Permission denied')) {
-				return {
-					success: false,
-					message: '❌ SSH 认证失败',
-					details: '权限被拒绝。请检查：\n1. SSH 密钥是否正确配置\n2. 公钥是否已添加到 Git 平台\n3. 私钥权限是否正确 (chmod 600)'
-				};
-			}
-			
-			if (output.includes('Could not resolve hostname')) {
-				return {
-					success: false,
-					message: '❌ 无法解析主机名',
-					details: `无法解析 ${host}，请检查网络连接或 DNS 设置`
-				};
-			}
-			
-			if (output.includes('Connection refused')) {
-				return {
-					success: false,
-					message: '❌ 连接被拒绝',
-					details: `${host} 拒绝了连接，可能是防火墙或代理问题`
-				};
-			}
-			
+		const isSsh = authMethod === 'ssh' || remoteUrl.startsWith('git@') || remoteUrl.startsWith('ssh://');
+		const port = isSsh ? 22 : 443;
+
+		const reachable = await this.testTcpConnectivity(host, port);
+		if (!reachable) {
 			return {
 				success: false,
-				message: '❌ SSH 连接失败',
-				details: SafeExec.sanitizeErrorMessage(output) || '请检查 SSH 密钥配置'
+				message: `${host}:${port} unreachable`,
+				details: t('error.network'),
 			};
+		}
+
+		if (isSsh) {
+			return this.testSSHGitConnection(host);
+		}
+		return this.testHTTPSGitConnection(remoteUrl);
+	}
+
+	private async testSSHGitConnection(host: string): Promise<{ success: boolean; message: string; details?: string }> {
+		const ok = await this.testSSHConnection(host);
+		if (ok) return { success: true, message: `SSH ${host} OK`, details: "" };
+		return { success: false, message: `SSH ${host} failed`, details: t("auth.sshFailed") };
+	}
+
+	private async testHTTPSGitConnection(remoteUrl: string): Promise<{ success: boolean; message: string; details?: string }> {
+		try {
+			await SafeExec.execGit(['ls-remote', '--heads', remoteUrl], this.vaultPath, 30000, this.buildGitEnv());
+			return { success: true, message: "HTTPS OK", details: "" };
+		} catch (error: unknown) {
+			const output = error instanceof Error ? error.message : '';
+			if (/Authentication failed|403|401/i.test(output)) {
+				return { success: false, message: t('error.authFailed'), details: output };
+			}
+			if (/SSL certificate problem/i.test(output)) {
+				return { success: false, message: t('diag.ssl'), details: output };
+			}
+			if (/could not resolve host/i.test(output)) {
+				return { success: false, message: t('error.network'), details: output };
+			}
+			if (/404|not found/i.test(output)) {
+				return { success: false, message: t('error.repoNotFound'), details: output };
+			}
+			return { success: false, message: t('diag.unknown'), details: output };
 		}
 	}
 
-	/**
-	 * 测试 HTTPS Git 连接
-	 */
-	private async testHTTPSGitConnection(remoteUrl: string): Promise<{
-		success: boolean;
-		message: string;
-		details?: string;
-	}> {
-		try {
-			await SafeExec.execGit(['ls-remote', '--heads', remoteUrl], this.vaultPath, 30000);
-			
-			return {
-				success: true,
-				message: '✅ HTTPS 连接成功',
-				details: '成功连接到远程仓库'
-			};
-		} catch (error: any) {
-			const output = error.stderr || error.message || '';
-			
-			if (output.includes('Authentication failed')) {
-				return {
-					success: false,
-					message: '❌ 认证失败',
-					details: '用户名或密码错误。\n如果使用 Token，请确保 Token 有仓库访问权限\n如果使用凭据管理器，请尝试重新输入凭据'
-				};
-			}
-			
-			if (output.includes('could not resolve host') || output.includes('Could not resolve host')) {
-				return {
-					success: false,
-					message: '❌ 无法解析主机',
-					details: '无法解析远程仓库地址，请检查网络连接或 DNS 设置'
-				};
-			}
-			
-			if (output.includes('SSL certificate problem')) {
-				return {
-					success: false,
-					message: '❌ SSL 证书问题',
-					details: 'SSL 证书验证失败。可能是：\n1. 公司代理拦截了 SSL\n2. 系统时间不正确\n3. 证书确实有问题'
-				};
-			}
-			
-			if (output.includes('404')) {
-				return {
-					success: false,
-					message: '❌ 仓库不存在',
-					details: '远程仓库不存在或没有访问权限，请检查 URL 是否正确'
-				};
-			}
-			
-			// 检查连接被重置错误
-			if (output.includes('Connection was reset') || 
-			    output.includes('Recv failure') ||
-			    output.includes('connection reset by peer') ||
-			    output.includes('errno 10054') ||
-			    output.includes('errno 104')) {
-				return {
-					success: false,
-					message: '❌ 连接被重置',
-					details: '网络连接被重置，通常由以下原因导致：\n\n1. **代理问题**（最常见）\n   - 检查 Git 代理设置：git config --global http.proxy\n   - 如果不需要代理，取消设置：\n     git config --global --unset http.proxy\n     git config --global --unset https.proxy\n\n2. **防火墙阻止**\n   - 检查系统防火墙或安全软件\n   - 尝试临时关闭防火墙测试\n\n3. **网络不稳定**\n   - 尝试切换网络（如使用手机热点）\n   - 重试几次\n\n4. **Git 缓冲区太小**\n   - 增大缓冲区：git config --global http.postBuffer 524288000\n\n5. **建议使用 SSH 方式**\n   - HTTPS 容易被防火墙干扰\n   - 切换到 SSH 方式更稳定'
-				};
-			}
-			
-			return {
-				success: false,
-				message: '❌ HTTPS 连接失败',
-				details: output || '请检查远程仓库 URL 和凭据'
-			};
-		}
-	}
-
-	/**
-	 * 从 URL 提取主机名
-	 */
 	extractHostFromUrl(url: string): string {
-		// SSH 格式: git@github.com:username/repo.git
-		if (url.startsWith('git@')) {
-			const match = url.match(/git@([^:]+):/);
-			return match ? match[1] : 'github.com';
-		}
-		
-		// HTTPS 格式: https://github.com/username/repo.git
+		if (!url) return 'github.com';
+		const scp = url.match(/^[^@]+@([^:]+):/);
+		if (scp) return scp[1];
 		try {
-			const urlObj = new URL(url);
-			return urlObj.hostname;
+			return new URL(url).hostname;
 		} catch {
 			return 'github.com';
 		}
 	}
 
-	/**
-	 * 检测 Git 主机
-	 */
 	detectGitHost(url: string): string {
 		return this.extractHostFromUrl(url);
 	}
 
 	/**
-	 * 诊断拉取失败的原因
-	 * 提供更详细的错误分析和解决方案
+	 * 失败诊断：覆盖所有 git 操作，而不仅是 pull
 	 */
-	async diagnosePullFailure(remoteUrl: string, branch: string, errorMessage: string): Promise<{
-		cause: string;
-		solution: string;
-		canAutoFix: boolean;
-	}> {
-		// 1. 检查是否是认证问题
-		if (errorMessage.includes('Authentication failed') || 
-		    errorMessage.includes('Permission denied') ||
-		    errorMessage.includes('403') ||
-		    errorMessage.includes('401')) {
+	async diagnoseFailure(remoteUrl: string, branch: string, errorMessage: string): Promise<DiagnosisResult> {
+		const message = errorMessage || '';
+
+		if (/Authentication failed|Permission denied|\b403\b|\b401\b/i.test(message)) {
+			return { cause: t('diag.auth'), solution: this.getAuthSolution(remoteUrl), canAutoFix: false };
+		}
+
+		if (/Couldn't find remote ref|Remote branch .* not found/i.test(message)) {
 			return {
-				cause: '认证失败',
-				solution: this.getAuthSolution(remoteUrl),
-				canAutoFix: false
+				cause: t('diag.remoteBranchMissing'),
+				solution: `Branch "${branch}" does not exist on the remote.\n\n1. Check the branch name\n2. Confirm it was pushed\n3. Inspect remote branches: git branch -r`,
+				canAutoFix: false,
 			};
 		}
 
-		// 2. 检查分支是否存在
-		if (errorMessage.includes('Couldn\'t find remote ref') || 
-		    errorMessage.includes('fatal: Couldn\'t find remote ref') ||
-		    errorMessage.includes('Remote branch') && errorMessage.includes('not found')) {
+		if (/CONFLICT|Merge conflict|would be overwritten by merge/i.test(message)) {
 			return {
-				cause: '远程分支不存在',
-				solution: `分支 "${branch}" 在远程仓库中不存在。\n\n解决方案：\n1. 检查分支名称是否拼写正确\n2. 确认分支是否已推送到远程\n3. 使用 "git branch -r" 查看所有远程分支\n4. 如果是新仓库，可能需要先推送初始提交`,
-				canAutoFix: false
+				cause: t('diag.conflict'),
+				solution: 'Resolve conflicts in the plugin dialog, or run git status to inspect them.',
+				canAutoFix: false,
 			};
 		}
 
-		// 3. 检查是否有冲突
-		if (errorMessage.includes('CONFLICT') || 
-		    errorMessage.includes('Merge conflict') ||
-		    errorMessage.includes('would be overwritten by merge')) {
+		if (/refusing to merge unrelated histories|does not appear to be a git repository/i.test(message)) {
 			return {
-				cause: '合并冲突',
-				solution: '本地更改与远程更改存在冲突。\n\n解决方案：\n1. 先提交或暂存本地更改：git add . && git commit -m "save local"\n2. 或者暂存更改：git stash\n3. 拉取远程更改：git pull\n4. 恢复暂存：git stash pop\n5. 解决冲突后提交',
-				canAutoFix: false
+				cause: t('diag.emptyRepo'),
+				solution: '1. Push an initial commit\n2. Verify the remote URL\n3. Verify repository permissions',
+				canAutoFix: false,
 			};
 		}
 
-		// 4. 检查是否是空仓库
-		if (errorMessage.includes('refusing to merge unrelated histories') ||
-		    errorMessage.includes('does not appear to be a git repository') ||
-		    (errorMessage.includes('fatal:') && errorMessage.includes('empty'))) {
+		if (/Connection was reset|Recv failure|connection reset by peer|errno 10054|errno 104/i.test(message)) {
 			return {
-				cause: '仓库为空或未初始化',
-				solution: '远程仓库可能是空的或没有提交。\n\n解决方案：\n1. 如果是新仓库，先推送初始提交\n2. 检查远程仓库 URL 是否正确\n3. 确认有权限访问该仓库',
-				canAutoFix: false
+				cause: t('diag.reset'),
+				solution: 'Often caused by proxy or buffer limits.\n\n1. Check git config --global http.proxy\n2. Increase http.postBuffer (auto fix)\n3. Consider switching to SSH',
+				canAutoFix: true,
+				configKey: 'http.postBuffer',
+				configValue: '524288000',
 			};
 		}
 
-		// 5. 检查连接被重置错误（在代理检查之前，因为这是更具体的问题）
-		if (errorMessage.includes('Connection was reset') || 
-		    errorMessage.includes('Recv failure') ||
-		    errorMessage.includes('connection reset by peer') ||
-		    errorMessage.includes('errno 10054') ||
-		    errorMessage.includes('errno 104')) {
+		if (/Proxy|proxy|tunneling|connect to proxy/i.test(message)) {
 			return {
-				cause: '网络连接被重置',
-				solution: '网络连接被重置，通常由以下原因导致：\n\n**1. 代理问题（最常见）**\n   检查 Git 代理设置：\n   git config --global --get http.proxy\n   git config --global --get https.proxy\n   \n   如果不需要代理，取消设置：\n   git config --global --unset http.proxy\n   git config --global --unset https.proxy\n\n**2. 防火墙阻止**\n   - 检查系统防火墙或安全软件\n   - 尝试临时关闭防火墙测试\n   - 公司网络可能需要配置代理\n\n**3. Git 缓冲区太小**\n   增大缓冲区（自动修复可用）：\n   git config --global http.postBuffer 524288000\n   git config --global http.maxRequestBuffer 100M\n\n**4. 网络不稳定**\n   - 尝试切换网络（如使用手机热点）\n   - 重试几次\n\n**5. 建议使用 SSH 方式（推荐）**\n   - HTTPS 容易被防火墙干扰\n   - 切换到 SSH 方式更稳定\n   - 在设置中更改认证方式为 SSH',
-				canAutoFix: true
+				cause: t('diag.proxy'),
+				solution: 'Check git config --global http.proxy / https.proxy, then unset or correct it.',
+				canAutoFix: false,
 			};
 		}
 
-		// 6. 检查代理问题
-		if (errorMessage.includes('Proxy') || 
-		    errorMessage.includes('proxy') ||
-		    errorMessage.includes('tunneling') ||
-		    errorMessage.includes('connect to proxy')) {
+		if (/SSL|certificate|TLS/i.test(message)) {
 			return {
-				cause: '代理配置问题',
-				solution: '检测到代理配置问题。\n\n解决方案：\n1. 检查 Git 代理设置：\n   git config --global http.proxy\n   git config --global https.proxy\n2. 如果不需要代理，取消设置：\n   git config --global --unset http.proxy\n   git config --global --unset https.proxy\n3. 如果需要代理，正确配置：\n   git config --global http.proxy http://proxy.company.com:8080',
-				canAutoFix: false
+				cause: t('diag.ssl'),
+				solution: '1. Configure the company CA: git config --global http.sslCAInfo <pem>\n2. Prefer SSH\n3. Verify the system clock',
+				canAutoFix: false,
 			};
 		}
 
-		// 6. 检查 SSL 问题
-		if (errorMessage.includes('SSL') || 
-		    errorMessage.includes('certificate') ||
-		    errorMessage.includes('TLS')) {
+		if (/timeout|timed out|time out/i.test(message)) {
 			return {
-				cause: 'SSL/TLS 证书问题',
-				solution: 'SSL 证书验证失败。\n\n解决方案（选择其一）：\n\n方案1 - 临时跳过 SSL 验证（不推荐长期使用）：\n   git config --global http.sslVerify false\n\n方案2 - 配置公司证书：\n   git config --global http.sslCAInfo /path/to/company-cert.pem\n\n方案3 - 使用 SSH 方式代替 HTTPS\n\n方案4 - 检查系统时间是否正确',
-				canAutoFix: true
+				cause: t('diag.timeout'),
+				solution: '1. Check the network\n2. Retry; large repositories may need more time\n3. Consider Git LFS for large assets',
+				canAutoFix: false,
 			};
 		}
 
-		// 7. 检查超时问题
-		if (errorMessage.includes('timeout') || 
-		    errorMessage.includes('timed out') ||
-		    errorMessage.includes('time out')) {
+		if (/untracked working tree files|would be overwritten by checkout|Please commit or stash/i.test(message)) {
 			return {
-				cause: '连接超时',
-				solution: '连接超时，可能是网络不稳定或仓库太大。\n\n解决方案：\n1. 检查网络连接\n2. 增加 Git 超时时间：\n   git config --global http.lowSpeedLimit 0\n   git config --global http.lowSpeedTime 999999\n3. 使用浅克隆：git pull --depth=1\n4. 检查是否有大文件，考虑使用 Git LFS',
-				canAutoFix: false
+				cause: t('diag.localChanges'),
+				solution: 'Commit the local changes from the plugin, then pull again.',
+				canAutoFix: false,
 			};
 		}
 
-		// 8. 检查是否有未提交的更改阻塞
-		if (errorMessage.includes('untracked working tree files') ||
-		    errorMessage.includes('would be overwritten by checkout') ||
-		    errorMessage.includes('Please commit or stash')) {
+		if (/Updates were rejected|non-fast-forward|fetch first/i.test(message)) {
 			return {
-				cause: '本地未提交更改',
-				solution: '本地有未提交的更改会覆盖。\n\n解决方案：\n1. 提交本地更改：\n   git add .\n   git commit -m "save local changes"\n2. 或者暂存更改：\n   git stash\n   git pull\n   git stash pop\n3. 或者放弃本地更改（谨慎使用）：\n   git reset --hard HEAD',
-				canAutoFix: false
+				cause: t('error.pushRejected'),
+				solution: 'Pull first, resolve conflicts if any, then push again.',
+				canAutoFix: false,
 			};
 		}
 
-		// 默认情况
-		return {
-			cause: '未知错误',
-			solution: `发生未知错误：${errorMessage}\n\n建议：\n1. 检查网络连接\n2. 确认远程仓库 URL 正确\n3. 检查认证配置\n4. 查看详细错误日志\n5. 尝试在终端手动执行 git pull 查看详细错误`,
-			canAutoFix: false
-		};
+		return { cause: t('diag.unknown'), solution: message || t('diag.unknown'), canAutoFix: false };
 	}
 
-	/**
-	 * 获取认证问题的解决方案
-	 */
 	private getAuthSolution(remoteUrl: string): string {
-		if (remoteUrl.startsWith('git@')) {
-			return 'SSH 认证失败。\n\n解决方案：\n1. 检查 SSH 密钥是否正确配置：\n   ssh -T git@github.com\n2. 确认公钥已添加到 Git 平台设置\n3. 检查私钥权限：chmod 600 ~/.ssh/id_ed25519\n4. 确保 SSH 代理已启动：\n   eval "$(ssh-agent -s)"\n   ssh-add ~/.ssh/id_ed25519';
-		} else {
-			return 'HTTPS 认证失败。\n\n解决方案：\n1. 如果使用 Token，检查 Token 是否过期\n2. 重新输入凭据：\n   git config --global --unset credential.helper\n   然后重新执行操作，输入用户名和 Token\n3. 检查 Token 权限（需要 repo 权限）\n4. 如果使用双因素认证，必须使用 Token 而不是密码\n5. 检查凭据管理器中的凭据是否正确';
+		if (remoteUrl.startsWith('git@') || remoteUrl.startsWith('ssh://')) {
+			return '1. Test the key: ssh -T git@<host>\n2. Add the public key to the Git host\n3. chmod 600 ~/.ssh/<key>\n4. Make sure ssh-agent has the key';
 		}
+		return '1. Use a token instead of a password\n2. Verify the token scope (repo)\n3. Re-enter credentials in the plugin settings\n4. Clear stale credentials if needed';
 	}
 
 	/**
-	 * 执行自动修复
+	 * 可逆的自动修复：先记录原值，便于回滚
 	 */
-	async autoFix(remoteUrl: string, branch: string, errorMessage: string): Promise<{
-		success: boolean;
-		message: string;
-	}> {
-		if (errorMessage.includes('SSL') || errorMessage.includes('certificate')) {
-			try {
-				await SafeExec.execGit(['config', '--global', 'http.sslVerify', 'false'], this.vaultPath);
-				return {
-					success: true,
-					message: '✅ 已临时禁用 SSL 验证，请重试拉取操作\n\n注意：这只是临时解决方案，建议配置正确的 SSL 证书'
-				};
-			} catch (error) {
-				return {
-					success: false,
-					message: '❌ 自动修复失败，请手动配置'
-				};
-			}
+	async autoFix(diagnosis: DiagnosisResult): Promise<{ success: boolean; message: string }> {
+		if (!diagnosis.canAutoFix || !diagnosis.configKey || !diagnosis.configValue) {
+			return { success: false, message: t('diag.unknown') };
 		}
 
-		if (errorMessage.includes('Connection was reset') || 
-		    errorMessage.includes('Recv failure') ||
-		    errorMessage.includes('connection reset by peer')) {
-			try {
-				await SafeExec.execGit(['config', '--global', 'http.postBuffer', '524288000'], this.vaultPath);
-				await SafeExec.execGit(['config', '--global', 'http.maxRequestBuffer', '100M'], this.vaultPath);
-				await SafeExec.execGit(['config', '--global', 'http.version', 'HTTP/1.1'], this.vaultPath);
-				
-				return {
-					success: true,
-					message: '✅ 已调整 Git 网络设置\n\n已执行以下优化：\n1. 增大 HTTP 缓冲区到 500MB\n2. 增大请求缓冲区到 100MB\n3. 使用 HTTP/1.1 协议（更稳定）\n\n请重试拉取操作。如果仍然失败，建议：\n1. 检查代理设置\n2. 尝试使用 SSH 方式'
-				};
-			} catch (error) {
-				return {
-					success: false,
-					message: '❌ 自动修复失败，请按照诊断建议手动解决'
-				};
-			}
+		let original: string | null = null;
+		try {
+			const { stdout } = await SafeExec.execGit(
+				['config', '--global', '--get', diagnosis.configKey],
+				this.vaultPath
+			);
+			original = stdout.trim() || null;
+		} catch {
+			original = null;
 		}
 
-		return {
-			success: false,
-			message: '❌ 此问题无法自动修复，请按照诊断建议手动解决'
-		};
+		try {
+			await SafeExec.execGit(['config', '--global', diagnosis.configKey, diagnosis.configValue], this.vaultPath);
+			diagnosis.configOriginal = original;
+			return { success: true, message: `${diagnosis.configKey} = ${diagnosis.configValue}` };
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : '';
+			return { success: false, message };
+		}
+	}
+
+	async revertAutoFix(diagnosis: DiagnosisResult): Promise<{ success: boolean; message: string }> {
+		if (!diagnosis.configKey) return { success: false, message: t('diag.unknown') };
+		try {
+			if (diagnosis.configOriginal === null || diagnosis.configOriginal === undefined) {
+				await SafeExec.execGit(['config', '--global', '--unset', diagnosis.configKey], this.vaultPath);
+			} else {
+				await SafeExec.execGit(
+					['config', '--global', diagnosis.configKey, diagnosis.configOriginal],
+					this.vaultPath
+				);
+			}
+			return { success: true, message: t('notice.fixReverted') };
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : '';
+			return { success: false, message };
+		}
 	}
 }

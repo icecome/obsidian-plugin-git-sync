@@ -1,913 +1,731 @@
-import { Notice } from 'obsidian';
 import * as path from 'path';
 import * as fs from 'fs';
-import { SafeExec } from './safeExec';
+import { SafeExec, CancelToken, ProgressInfo } from './safeExec';
+import {
+	parseStatusZ,
+	summarizeStatus,
+	extractConflicts,
+	parseAheadBehind,
+	parseCommitLog,
+	hasConflictMarkers,
+	StatusEntry,
+	ChangeStats,
+	CommitEntry,
+} from './statusParser';
+import { t } from './i18n';
+
+export type PullStrategy = 'merge' | 'rebase' | 'ff-only';
+
+export interface PendingChange extends StatusEntry {
+	/** 面向用户的状态文案 */
+	statusText: string;
+}
+
+export interface RemoteTrackingState {
+	hasUpstream: boolean;
+	ahead: number;
+	behind: number;
+}
+
+const DEFAULT_IGNORE_RULES = [
+	'# Obsidian 工作区与缓存（高频变动，不建议纳入版本控制）',
+	'.obsidian/workspace.json',
+	'.obsidian/workspace-mobile.json',
+	'.obsidian/cache',
+	'.trash/',
+	'.DS_Store',
+	'Thumbs.db',
+];
 
 export class GitManager {
 	private vaultPath: string;
 	private gitPath: string;
+	private envProvider?: () => NodeJS.ProcessEnv;
 
 	constructor(vaultPath: string) {
 		this.vaultPath = vaultPath;
 		this.gitPath = path.join(vaultPath, '.git');
 	}
 
-	/**
-	 * 检查 Git 是否已安装
-	 */
+	/** 注入环境变量（SSH 密钥、凭据辅助等），供所有 git 调用使用 */
+	setEnvProvider(provider: () => NodeJS.ProcessEnv): void {
+		this.envProvider = provider;
+	}
+
+	getRepoPath(): string {
+		return this.vaultPath;
+	}
+
+	private env(): NodeJS.ProcessEnv | undefined {
+		return this.envProvider ? this.envProvider() : undefined;
+	}
+
+	private run(args: string[], timeoutMs?: number) {
+		return SafeExec.execGit(args, this.vaultPath, timeoutMs, this.env());
+	}
+
 	async isGitInstalled(): Promise<{ installed: boolean; version: string; message: string }> {
 		try {
-			const { stdout } = await SafeExec.execGit(['--version'], this.vaultPath, 10000);
+			const { stdout } = await this.run(['--version'], 10000);
 			const versionMatch = stdout.match(/git version (\d+\.\d+\.\d+)/i);
 			const version = versionMatch ? versionMatch[1] : stdout.trim();
-			
-			return {
-				installed: true,
-				version,
-				message: `Git 已安装 (版本 ${version})`
-			};
-		} catch (error: any) {
-			const errorMessage = error.message || '';
-			
-			if (errorMessage.includes('not found') || 
-				errorMessage.includes('not recognized') ||
-				errorMessage.includes('ENOENT') ||
-				errorMessage.includes('spawn git ENOENT')) {
-				return {
-					installed: false,
-					version: '',
-					message: 'Git 未安装。请先安装 Git:\n• Windows: https://git-scm.com/download/win\n• macOS: brew install git\n• Linux: sudo apt install git'
-				};
+			return { installed: true, version, message: `Git ${version}` };
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : '';
+			if (/ENOENT|not found|not recognized|未安装/.test(message)) {
+				return { installed: false, version: '', message: t('error.gitNotInstalled') };
 			}
-			
-			return {
-				installed: false,
-				version: '',
-				message: '无法检测 Git 安装状态: ' + errorMessage
-			};
+			return { installed: false, version: '', message: t('error.gitNotInstalled') };
 		}
 	}
 
-	/**
-	 * 检查 vault 是否是 git 仓库
-	 */
 	async isGitRepository(): Promise<boolean> {
 		try {
-			await SafeExec.execGit(['rev-parse', '--git-dir'], this.vaultPath);
+			await this.run(['rev-parse', '--git-dir']);
 			return true;
-		} catch (error) {
+		} catch {
 			return false;
 		}
 	}
 
-	/**
-	 * 初始化 git 仓库
-	 */
 	async initRepository(): Promise<void> {
 		try {
-			await SafeExec.execGit(['init'], this.vaultPath);
-			new Notice('Git 仓库初始化成功');
-		} catch (error) {
-			console.error('Git init error:', error);
-			throw new Error('初始化 Git 仓库失败');
+			await this.run(['init']);
+		} catch {
+			throw new Error(t('notice.initFailed', { message: 'git init' }));
 		}
+		await this.ensureDefaultIgnoreRules();
 	}
 
 	/**
-	 * 检查是否有未提交的更改
+	 * 写入推荐默认忽略规则；已存在 .gitignore 时不覆盖，仅追加缺失项
 	 */
+	async ensureDefaultIgnoreRules(): Promise<{ added: string[]; existed: boolean }> {
+		const ignorePath = path.join(this.vaultPath, '.gitignore');
+		let existing = '';
+		if (fs.existsSync(ignorePath)) {
+			existing = fs.readFileSync(ignorePath, 'utf8');
+		}
+
+		const missing = DEFAULT_IGNORE_RULES.filter(rule => {
+			if (rule.startsWith('#')) return false;
+			const escaped = rule.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			return !new RegExp(`(^|\\n)${escaped}(\\r?\\n|$)`, 'm').test(existing);
+		});
+
+		if (missing.length === 0) {
+			return { added: [], existed: existing.length > 0 };
+		}
+
+		const block = [
+			existing.trim().length > 0 ? '' : '',
+			'# Obsidian 工作区与缓存（高频变动，不建议纳入版本控制）',
+			...missing,
+			'',
+		].join('\n');
+
+		fs.writeFileSync(ignorePath, existing.replace(/\s*$/, '') + '\n' + block, 'utf8');
+		return { added: missing, existed: existing.length > 0 };
+	}
+
+	/**
+	 * 追加自定义忽略路径
+	 */
+	async addIgnorePath(relativePath: string): Promise<void> {
+		const ignorePath = path.join(this.vaultPath, '.gitignore');
+		const normalized = relativePath.replace(/\\/g, '/').replace(/^\.?\//, '').trim();
+		if (!normalized) throw new Error('empty path');
+
+		let existing = '';
+		if (fs.existsSync(ignorePath)) {
+			existing = fs.readFileSync(ignorePath, 'utf8');
+		}
+		const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+		if (new RegExp(`(^|\\n)${escaped}(\\r?\\n|$)`, 'm').test(existing)) {
+			return;
+		}
+		const suffix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+		fs.writeFileSync(ignorePath, `${existing}${suffix}${normalized}\n`, 'utf8');
+	}
+
+	async readGitignore(): Promise<string> {
+		const ignorePath = path.join(this.vaultPath, '.gitignore');
+		return fs.existsSync(ignorePath) ? fs.readFileSync(ignorePath, 'utf8') : '';
+	}
+
+	async getStatusEntries(): Promise<StatusEntry[]> {
+		try {
+			const { stdout } = await this.run(['status', '--porcelain', '-z', '--untracked-files=all']);
+			return parseStatusZ(stdout);
+		} catch {
+			return [];
+		}
+	}
+
 	async hasChanges(): Promise<boolean> {
-		try {
-			const { stdout } = await SafeExec.execGit(['status', '--porcelain'], this.vaultPath);
-			return stdout.trim().length > 0;
-		} catch (error) {
-			console.error('Git status error:', error);
-			return false;
-		}
+		const entries = await this.getStatusEntries();
+		return entries.length > 0;
 	}
 
-	/**
-	 * 检查 Git 用户配置
-	 */
+	async getChangeStats(): Promise<ChangeStats> {
+		const entries = await this.getStatusEntries();
+		return summarizeStatus(entries);
+	}
+
 	async checkGitUserConfig(): Promise<{ configured: boolean; name: string; email: string; message: string }> {
+		let name = '';
+		let email = '';
 		try {
-			let name = '';
-			let email = '';
-			
-			try {
-				const { stdout } = await SafeExec.execGit(['config', 'user.name'], this.vaultPath);
-				name = stdout.trim();
-			} catch (e) {
-				// 未配置
-			}
-			
-			try {
-				const { stdout } = await SafeExec.execGit(['config', 'user.email'], this.vaultPath);
-				email = stdout.trim();
-			} catch (e) {
-				// 未配置
-			}
-			
-			if (name && email) {
-				return {
-					configured: true,
-					name,
-					email,
-					message: `Git 用户已配置: ${name} <${email}>`
-				};
-			}
-			
-			return {
-				configured: false,
-				name,
-				email,
-				message: `未配置 Git 用户信息。请在下方输入您的名字和邮箱。`
-			};
-		} catch (error: any) {
-			return {
-				configured: false,
-				name: '',
-				email: '',
-				message: '检查 Git 配置失败: ' + (error.message || '未知错误')
-			};
+			name = (await this.run(['config', 'user.name'])).stdout.trim();
+		} catch {
+			// 未配置
 		}
+		try {
+			email = (await this.run(['config', 'user.email'])).stdout.trim();
+		} catch {
+			// 未配置
+		}
+
+		if (name && email) {
+			return { configured: true, name, email, message: `Git: ${name} <${email}>` };
+		}
+		return { configured: false, name, email, message: t('error.noUserConfig') };
 	}
 
-	/**
-	 * 设置 Git 用户信息
-	 * @param name 用户名
-	 * @param email 邮箱
-	 * @param global 是否设置为全局配置
-	 */
 	async setGitUserConfig(name: string, email: string, global: boolean = true): Promise<void> {
-		if (!name || name.trim() === '') {
-			throw new Error('用户名不能为空');
-		}
-		if (!email || email.trim() === '') {
-			throw new Error('邮箱不能为空');
-		}
-		
-		const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-		if (!emailPattern.test(email)) {
-			throw new Error('邮箱格式不正确');
-		}
-		
+		if (!name || name.trim() === '') throw new Error(t('modal.user.needName'));
+		if (!email || email.trim() === '') throw new Error(t('modal.user.needEmail'));
+		if (!SafeExec.isValidEmail(email)) throw new Error(t('modal.user.badEmail'));
+
 		const scope = global ? '--global' : '--local';
-		
-		try {
-			await SafeExec.execGit(['config', scope, 'user.name', name], this.vaultPath);
-			await SafeExec.execGit(['config', scope, 'user.email', email], this.vaultPath);
-		} catch (error: any) {
-			throw new Error('设置 Git 用户信息失败: ' + (error.message || '未知错误'));
-		}
+		await this.run(['config', scope, 'user.name', name]);
+		await this.run(['config', scope, 'user.email', email]);
 	}
 
-	/**
-	 * 获取未提交更改的统计
-	 * Git status --porcelain 格式说明:
-	 * XY PATH
-	 * X 是暂存区状态, Y 是工作区状态
-	 * ?? = 未跟踪文件
-	 * A  = 新增到暂存区
-	 * M  = 修改
-	 * D  = 删除
-	 */
-	async getChangeStats(): Promise<{ added: number; modified: number; deleted: number }> {
-		try {
-			// 使用 -z 参数避免编码问题
-			const { stdout } = await SafeExec.execGit(['status', '--porcelain', '-z'], this.vaultPath);
-			const entries = stdout.split('\0');
-			
-			let added = 0;
-			let modified = 0;
-			let deleted = 0;
-
-			for (const entry of entries) {
-				if (!entry || entry.length < 2) continue;
-				
-				const indexStatus = entry.charAt(0);
-				const workTreeStatus = entry.charAt(1);
-				
-				if (indexStatus === '?' && workTreeStatus === '?') {
-					added++;
-				} else if (indexStatus === 'A' || workTreeStatus === 'A') {
-					added++;
-				} else if (indexStatus === 'D' || workTreeStatus === 'D') {
-					deleted++;
-				} else if (indexStatus === 'M' || workTreeStatus === 'M') {
-					modified++;
-				} else if (indexStatus === 'R' || workTreeStatus === 'R') {
-					modified++;
-				} else if (indexStatus === 'C' || workTreeStatus === 'C') {
-					modified++;
-				}
-			}
-
-			return { added, modified, deleted };
-		} catch (error) {
-			return { added: 0, modified: 0, deleted: 0 };
-		}
-	}
-
-	/**
-	 * 添加所有文件到暂存区
-	 */
 	async addAll(): Promise<void> {
 		try {
-			await SafeExec.execGit(['add', '-A'], this.vaultPath);
-		} catch (error: any) {
-			console.error('Git add error:', error);
-			const errorMsg = error.stderr || error.message || '';
-			
-			if (errorMsg.includes('Permission denied') || errorMsg.includes('permission')) {
-				throw new Error('文件权限不足，请检查文件是否被其他程序占用');
-			}
-			
-			if (errorMsg.includes('not a git repository')) {
-				throw new Error('当前目录不是 Git 仓库，请先初始化');
-			}
-			
-			throw new Error('添加文件到暂存区失败: ' + errorMsg);
+			await this.run(['add', '-A']);
+		} catch (error: unknown) {
+			throw this.wrapAddError(error);
 		}
 	}
 
 	/**
-	 * 提交更改
+	 * 暂存指定文件。
+	 * 重命名条目需要同时暂存新路径与旧路径，且必须逐条执行（git 不接受同时传入的旧/新路径对）。
 	 */
+	async addFiles(files: string[], entries: PendingChange[] = []): Promise<void> {
+		if (files.length === 0) return;
+
+		const byPath = new Map<string, PendingChange>();
+		for (const entry of entries) {
+			byPath.set(entry.path, entry);
+		}
+
+		const failed: string[] = [];
+		const errors: string[] = [];
+
+		const stage = async (target: string) => {
+			try {
+				await this.run(['add', '-A', '--', target]);
+			} catch (error: unknown) {
+				const message = error instanceof Error ? error.message : '';
+				// 旧路径在重命名后可能已不存在，单独再尝试一次普通 add 以触发删除记录
+				try {
+					await this.run(['add', '--', target]);
+				} catch {
+					failed.push(target);
+					if (message && !errors.includes(message)) errors.push(message);
+				}
+			}
+		};
+
+		for (const file of files) {
+			const entry = byPath.get(file);
+			await stage(file);
+			if (entry?.origPath && entry.origPath !== file) {
+				await stage(entry.origPath);
+			}
+		}
+
+		if (failed.length > 0) {
+			const errorMsg = errors.length > 0 ? errors[0] : '';
+			if (/Permission denied|permission/i.test(errorMsg)) {
+				throw new Error(t('error.permission'));
+			}
+			if (/not a git repository/i.test(errorMsg)) {
+				throw new Error(t('error.notRepo'));
+			}
+			if (/did not match any files/i.test(errorMsg)) {
+				throw new Error(t('error.pathspec', { files: failed.slice(0, 5).join(', ') }));
+			}
+			throw new Error(t('error.addFailed', { message: errorMsg || failed.join(', ') }));
+		}
+	}
+
+	private wrapAddError(error: unknown): Error {
+		const message = error instanceof Error ? error.message : '';
+		if (/Permission denied|permission/i.test(message)) return new Error(t('error.permission'));
+		if (/not a git repository/i.test(message)) return new Error(t('error.notRepo'));
+		return new Error(t('error.addFailed', { message }));
+	}
+
 	async commit(message: string): Promise<void> {
-		// 验证提交信息
 		if (!SafeExec.isValidCommitMessage(message)) {
-			throw new Error('提交信息无效或包含非法字符');
+			throw new Error(t('error.invalidCommit'));
 		}
-
 		try {
-			await SafeExec.execGit(['commit', '-m', message], this.vaultPath);
-		} catch (error: any) {
-			console.error('Git commit error:', error);
-			const errorMessage = error.stderr || error.message || '';
-			
-			if (errorMessage.includes('Author identity unknown') || 
-				errorMessage.includes('Please tell me who you are') ||
-				errorMessage.includes('user.name') || 
-				errorMessage.includes('user.email')) {
-				throw new Error('未配置 Git 用户信息。请在终端运行:\ngit config --global user.name "你的名字"\ngit config --global user.email "你的邮箱"');
+			await this.run(['commit', '-m', message]);
+		} catch (error: unknown) {
+			const message2 = error instanceof Error ? error.message : '';
+			if (/Author identity unknown|Please tell me who you are|user\.name|user\.email/i.test(message2)) {
+				throw new Error(t('error.noUserConfig'));
 			}
-			
-			if (errorMessage.includes('nothing to commit')) {
-				throw new Error('没有更改需要提交');
+			if (/nothing to commit|no changes added/i.test(message2)) {
+				throw new Error(t('error.nothingToCommit'));
 			}
-			
-			if (errorMessage.includes('pre-commit') || errorMessage.includes('hook')) {
-				throw new Error('Git hook 执行失败: ' + errorMessage);
+			if (/pre-commit|hook/i.test(message2)) {
+				throw new Error(t('error.hookFailed', { message: message2 }));
 			}
-			
-			throw new Error('提交失败: ' + errorMessage);
+			throw new Error(t('error.commitFailed', { message: message2 }));
 		}
 	}
 
-	/**
-	 * 添加远程仓库
-	 */
 	async addRemote(url: string): Promise<void> {
-		// 验证 URL
-		if (!SafeExec.isValidGitUrl(url)) {
-			throw new Error('无效的 Git URL 格式');
-		}
-
+		if (!SafeExec.isValidGitUrl(url)) throw new Error(t('error.invalidUrl'));
 		try {
-			// 检查是否已有远程仓库
-			const { stdout } = await SafeExec.execGit(['remote'], this.vaultPath);
-			if (stdout.includes('origin')) {
-				await SafeExec.execGit(['remote', 'remove', 'origin'], this.vaultPath);
-			}
-			await SafeExec.execGit(['remote', 'add', 'origin', url], this.vaultPath);
-		} catch (error) {
-			console.error('Git remote error:', error);
-			throw new Error('添加远程仓库失败');
-		}
-	}
-
-	/**
-	 * 拉取远程更改
-	 * 设置 10 分钟超时，防止大仓库拉取时超时
-	 */
-	async pull(branch: string): Promise<void> {
-		// 验证分支名称
-		if (!SafeExec.isValidBranchName(branch)) {
-			throw new Error('无效的分支名称');
-		}
-
-		try {
-			// 使用 --allow-unrelated-histories 允许合并不相关的历史
-			// 设置 10 分钟超时（600000 毫秒）
-			await SafeExec.execGit(
-				['pull', 'origin', branch, '--allow-unrelated-histories'], 
-				this.vaultPath,
-				600000
-			);
-		} catch (error: any) {
-			console.error('Git pull error:', error);
-			const errorMsg = error.stderr || error.message || '';
-			
-			// 认证失败
-			if (errorMsg.includes('Permission denied') || 
-				errorMsg.includes('Authentication failed') ||
-				errorMsg.includes('403')) {
-				throw new Error('认证失败，请检查 SSH 密钥或 HTTPS 凭据配置');
-			}
-			
-			// 远程仓库不存在
-			if (errorMsg.includes('repository not found') ||
-				errorMsg.includes('does not exist') ||
-				errorMsg.includes('404')) {
-				throw new Error('远程仓库不存在，请检查仓库 URL');
-			}
-			
-			// 网络问题
-			if (errorMsg.includes('Could not resolve host') ||
-				errorMsg.includes('Network is unreachable') ||
-				errorMsg.includes('Connection refused') ||
-				errorMsg.includes('timed out')) {
-				throw new Error('网络连接失败，请检查网络设置');
-			}
-			
-			// 本地有未提交的更改
-			if (errorMsg.includes('local changes would be overwritten') ||
-				errorMsg.includes('Please commit your changes')) {
-				throw new Error('本地有未提交的更改，请先提交或暂存');
-			}
-			
-			// 合并冲突
-			if (errorMsg.includes('CONFLICT') || 
-				errorMsg.includes('Merge conflict')) {
-				throw new Error('合并冲突，请解决冲突后继续');
-			}
-			
-			throw new Error('拉取失败: ' + errorMsg);
-		}
-	}
-
-	/**
-	 * 拉取远程更改（带进度回调）
-	 * 用于实时显示拉取进度
-	 */
-	async pullWithProgress(
-		branch: string, 
-		onProgress: (progress: { percent: number; current: number; total: number; speed: string }) => void
-	): Promise<void> {
-		// 验证分支名称
-		if (!SafeExec.isValidBranchName(branch)) {
-			throw new Error('无效的分支名称');
-		}
-
-		try {
-			// 使用 --progress 强制显示进度，使用 --allow-unrelated-histories 允许合并不相关的历史
-			await SafeExec.execGitWithProgress(
-				['pull', '--progress', 'origin', branch, '--allow-unrelated-histories'], 
-				this.vaultPath,
-				onProgress,
-				600000
-			);
-		} catch (error: any) {
-			console.error('Git pull error:', error);
-			const errorMessage = error.message || '';
-			throw new Error(`拉取失败: ${errorMessage}`);
-		}
-	}
-
-	/**
-	 * 获取详细的拉取错误信息
-	 */
-	async getPullErrorDetails(branch: string): Promise<string> {
-		// 验证分支名称
-		if (!SafeExec.isValidBranchName(branch)) {
-			return '无效的分支名称';
-		}
-
-		try {
-			await SafeExec.execGit(['pull', 'origin', branch], this.vaultPath);
-			return '';
-		} catch (error: any) {
-			return error.stderr || error.message || '未知错误';
-		}
-	}
-
-	/**
-	 * 推送到远程仓库
-	 * 设置 10 分钟超时
-	 */
-	async push(branch: string): Promise<void> {
-		// 验证分支名称
-		if (!SafeExec.isValidBranchName(branch)) {
-			throw new Error('无效的分支名称');
-		}
-
-		try {
-			// 设置 10 分钟超时（600000 毫秒）
-			await SafeExec.execGit(
-				['push', 'origin', branch], 
-				this.vaultPath,
-				600000
-			);
-		} catch (error: any) {
-			console.error('Git push error:', error);
-			const errorMsg = error.stderr || error.message || '';
-			
-			// 认证失败
-			if (errorMsg.includes('Permission denied') || 
-				errorMsg.includes('Authentication failed') ||
-				errorMsg.includes('403')) {
-				throw new Error('认证失败，请检查 SSH 密钥或 HTTPS 凭据配置');
-			}
-			
-			// 远程仓库不存在
-			if (errorMsg.includes('repository not found') ||
-				errorMsg.includes('does not exist') ||
-				errorMsg.includes('404')) {
-				throw new Error('远程仓库不存在，请检查仓库 URL');
-			}
-			
-			// 网络问题
-			if (errorMsg.includes('Could not resolve host') ||
-				errorMsg.includes('Network is unreachable') ||
-				errorMsg.includes('Connection refused') ||
-				errorMsg.includes('timed out')) {
-				throw new Error('网络连接失败，请检查网络设置');
-			}
-			
-			// 远程有新提交，需要先拉取
-			if (errorMsg.includes('Updates were rejected') ||
-				errorMsg.includes('non-fast-forward') ||
-				errorMsg.includes('fetch first')) {
-				throw new Error('远程仓库有新提交，请先拉取最新更改');
-			}
-			
-			// detached HEAD 状态
-			if (errorMsg.includes('detached HEAD')) {
-				throw new Error('当前处于 detached HEAD 状态，请先切换到有效分支');
-			}
-			
-			throw new Error('推送失败: ' + errorMsg);
-		}
-	}
-
-	/**
-	 * 设置上游分支
-	 */
-	async setUpstream(branch: string): Promise<void> {
-		// 验证分支名称
-		if (!SafeExec.isValidBranchName(branch)) {
-			throw new Error('无效的分支名称');
-		}
-
-		try {
-			await SafeExec.execGit(['push', '-u', 'origin', branch], this.vaultPath);
-		} catch (error) {
-			console.error('Git set upstream error:', error);
-			throw new Error('设置上游分支失败');
-		}
-	}
-
-	/**
-	 * 设置当前分支（如果不存在则创建）
-	 */
-	async setBranch(branch: string): Promise<void> {
-		// 验证分支名称
-		if (!SafeExec.isValidBranchName(branch)) {
-			throw new Error('无效的分支名称');
-		}
-
-		try {
-			// 检查分支是否存在
-			const { stdout } = await SafeExec.execGit(['branch', '--list', branch], this.vaultPath);
-			
-			if (stdout.trim()) {
-				// 分支存在，切换到该分支
-				await SafeExec.execGit(['checkout', branch], this.vaultPath);
+			const { stdout } = await this.run(['remote']);
+			if (stdout.split('\n').map(line => line.trim()).includes('origin')) {
+				await this.run(['remote', 'set-url', 'origin', url]);
 			} else {
-				// 分支不存在，创建并切换
-				await SafeExec.execGit(['checkout', '-b', branch], this.vaultPath);
+				await this.run(['remote', 'add', 'origin', url]);
 			}
-		} catch (error) {
-			console.error('Git set branch error:', error);
-			throw new Error('设置分支失败');
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : '';
+			throw new Error(t('settings.remoteFailed', { message }));
+		}
+	}
+
+	async pull(
+		branch: string,
+		strategy: PullStrategy = 'merge',
+		options: { onProgress?: (progress: ProgressInfo) => void; token?: CancelToken } = {}
+	): Promise<void> {
+		if (!SafeExec.isValidBranchName(branch)) throw new Error(t('error.invalidBranch'));
+
+		const args = ['pull'];
+		if (options.onProgress) args.push('--progress');
+		if (strategy === 'rebase') {
+			args.push('--rebase');
+		} else if (strategy === 'ff-only') {
+			args.push('--ff-only');
+		} else {
+			args.push('--no-rebase', '--allow-unrelated-histories');
+		}
+		args.push('origin', branch);
+
+		try {
+			if (options.onProgress) {
+				await SafeExec.execGitWithProgress(args, {
+					cwd: this.vaultPath,
+					env: this.env(),
+					timeoutMs: 600000,
+					onProgress: options.onProgress,
+					token: options.token,
+				});
+			} else {
+				await this.run(args, 600000);
+			}
+		} catch (error: unknown) {
+			throw this.translateGitError(error);
+		}
+	}
+
+	async fetch(options: { token?: CancelToken } = {}): Promise<void> {
+		try {
+			await this.run(['fetch', '--prune', 'origin'], 600000);
+		} catch (error: unknown) {
+			if (options.token?.isCancelled) throw error;
+			// fetch 失败不阻断主流程，交由后续 pull/push 报错
+		}
+	}
+
+	async push(
+		branch: string,
+		options: { onProgress?: (progress: ProgressInfo) => void; token?: CancelToken } = {}
+	): Promise<void> {
+		if (!SafeExec.isValidBranchName(branch)) throw new Error(t('error.invalidBranch'));
+
+		const args = ['push'];
+		if (options.onProgress) args.push('--progress');
+		args.push('origin', branch);
+
+		try {
+			if (options.onProgress) {
+				await SafeExec.execGitWithProgress(args, {
+					cwd: this.vaultPath,
+					env: this.env(),
+					timeoutMs: 600000,
+					onProgress: options.onProgress,
+					token: options.token,
+				});
+			} else {
+				await this.run(args, 600000);
+			}
+		} catch (error: unknown) {
+			throw this.translateGitError(error);
 		}
 	}
 
 	/**
-	 * 获取当前分支
+	 * 把底层 git 错误翻译为界面文案，同时保留原始输出供诊断使用。
 	 */
+	private translateGitError(error: unknown): Error {
+		const raw = error instanceof Error ? error.message : String(error);
+		const build = (localized: string): Error => {
+			const wrapped = new Error(localized);
+			(wrapped as Error & { rawMessage?: string }).rawMessage = raw;
+			return wrapped;
+		};
+
+		if (/Permission denied|Authentication failed|403|401/i.test(raw)) {
+			return build(t("error.authFailed"));
+		}
+		if (/repository not found|does not exist|404/i.test(raw)) {
+			return build(t("error.repoNotFound"));
+		}
+		if (/Could not resolve host|Network is unreachable|Connection refused|timed out/i.test(raw)) {
+			return build(t("error.network"));
+		}
+		if (/local changes would be overwritten|Please commit your changes|Please commit or stash/i.test(raw)) {
+			return build(t("error.localChanges"));
+		}
+		if (/CONFLICT|Merge conflict/i.test(raw)) {
+			return build(t("error.mergeConflict"));
+		}
+		if (/Updates were rejected|non-fast-forward|fetch first/i.test(raw)) {
+			return build(t("error.pushRejected"));
+		}
+		if (/detached HEAD/i.test(raw)) {
+			return build(t("error.detachedHead"));
+		}
+		return error instanceof Error ? error : new Error(raw);
+	}
+
+	async setUpstream(branch: string): Promise<void> {
+		if (!SafeExec.isValidBranchName(branch)) throw new Error(t('error.invalidBranch'));
+		try {
+			await this.run(['push', '-u', 'origin', branch], 600000);
+		} catch (error: unknown) {
+			throw this.translateGitError(error);
+		}
+	}
+
+	async setBranch(branch: string): Promise<void> {
+		if (!SafeExec.isValidBranchName(branch)) throw new Error(t('error.invalidBranch'));
+		const { stdout } = await this.run(['branch', '--list', branch]);
+		if (stdout.trim()) {
+			await this.run(['checkout', branch]);
+		} else {
+			await this.run(['checkout', '-b', branch]);
+		}
+	}
+
 	async getCurrentBranch(): Promise<string> {
 		try {
-			const { stdout } = await SafeExec.execGit(['branch', '--show-current'], this.vaultPath);
+			const { stdout } = await this.run(['branch', '--show-current']);
 			return stdout.trim();
-		} catch (error) {
-			return 'main';
-		}
-	}
-
-	/**
-	 * 创建并切换到分支
-	 */
-	async createBranch(branch: string): Promise<void> {
-		// 验证分支名称
-		if (!SafeExec.isValidBranchName(branch)) {
-			throw new Error('无效的分支名称');
-		}
-
-		try {
-			await SafeExec.execGit(['checkout', '-b', branch], this.vaultPath);
-		} catch (error) {
-			console.error('Git create branch error:', error);
-			throw new Error('创建分支失败');
-		}
-	}
-
-	/**
-	 * 切换到分支
-	 */
-	async checkoutBranch(branch: string): Promise<void> {
-		// 验证分支名称
-		if (!SafeExec.isValidBranchName(branch)) {
-			throw new Error('无效的分支名称');
-		}
-
-		try {
-			await SafeExec.execGit(['checkout', branch], this.vaultPath);
-		} catch (error) {
-			console.error('Git checkout error:', error);
-			throw new Error('切换分支失败');
-		}
-	}
-
-	/**
-	 * 获取远程仓库 URL
-	 */
-	async getRemoteUrl(): Promise<string> {
-		try {
-			const { stdout } = await SafeExec.execGit(['remote', 'get-url', 'origin'], this.vaultPath);
-			return stdout.trim();
-		} catch (error) {
+		} catch {
 			return '';
 		}
 	}
 
-	/**
-	 * 获取最近的提交历史
-	 */
-	async getRecentCommits(count: number = 5): Promise<Array<{ hash: string; message: string; date: string }>> {
-		// 验证数量
-		if (count < 1 || count > 100) {
-			count = 5;
-		}
-
+	async getRemoteUrl(): Promise<string> {
 		try {
-			const { stdout } = await SafeExec.execGit(
-				['log', '--oneline', `--pretty=format:%h|%s|%ci`, '-n', count.toString()],
-				this.vaultPath
-			);
-			
-			return stdout.trim().split('\n').filter((line: string) => line).map((line: string) => {
-				const [hash, message, date] = line.split('|');
-				return { hash, message, date };
-			});
-		} catch (error) {
-			return [];
+			const { stdout } = await this.run(['remote', 'get-url', 'origin']);
+			return stdout.trim();
+		} catch {
+			return '';
 		}
 	}
 
-	/**
-	 * 获取待提交的更改文件列表
-	 */
-	async getPendingChanges(): Promise<Array<{ status: string; file: string; statusText: string }>> {
-		try {
-			// 使用 -z 参数获取 null 分隔的输出，避免编码问题
-			const { stdout } = await SafeExec.execGit(['status', '--porcelain', '-z'], this.vaultPath);
-			
-			const statusMap: { [key: string]: string } = {
-				'A': '新增',
-				'M': '修改',
-				'D': '删除',
-				'?': '未跟踪',
-				'R': '重命名',
-				'C': '复制'
-			};
-			
-			const results: Array<{ status: string; file: string; statusText: string }> = [];
-			const entries = stdout.split('\0');
-			
-			for (let i = 0; i < entries.length; i++) {
-				const entry = entries[i];
-				if (!entry || entry.length < 3) continue;
-				
-				// git status --porcelain -z 格式: XY FILENAME
-				// XY 是 2 字符状态码，后面可能有空格
-				const statusCode = entry.substring(0, 2);
-				let file = entry.substring(2).trimStart();
-				
-				// 处理重命名情况，下一个 entry 是新文件名
-				if (statusCode.startsWith('R') && i + 1 < entries.length) {
-					// 重命名格式: R  old\0new，下一个 entry 是新文件名
-					const nextEntry = entries[++i];
-					if (nextEntry && nextEntry.length > 0) {
-						file = nextEntry;
-					}
-				}
-				
-				// 获取状态文本
-				const statusKey = statusCode.trim().charAt(0);
-				const statusText = statusMap[statusKey] || '更改';
-				
-				results.push({
-					status: statusCode,
-					file: file,
-					statusText: statusText
-				});
-			}
-			
-			return results;
-		} catch (error) {
-			return [];
-		}
-	}
-
-	/**
-	 * 添加指定文件到暂存区
-	 */
-	async addFiles(files: string[]): Promise<void> {
-		if (files.length === 0) return;
-		
-		const failedFiles: string[] = [];
-		const errors: string[] = [];
-		
-		for (const file of files) {
-			try {
-				await SafeExec.execGit(['add', '--', file], this.vaultPath);
-			} catch (error: any) {
-				console.error(`Git add file error (${file}):`, error);
-				failedFiles.push(file);
-				const errorMsg = error.stderr || error.message || '';
-				if (errorMsg && !errors.includes(errorMsg)) {
-					errors.push(errorMsg);
-				}
-			}
-		}
-		
-		if (failedFiles.length > 0) {
-			const errorMsg = errors.length > 0 ? errors[0] : '未知错误';
-			
-			if (errorMsg.includes('Permission denied') || errorMsg.includes('permission')) {
-				throw new Error(`文件权限不足，无法添加: ${failedFiles[0]}\n请检查文件是否被其他程序占用`);
-			}
-			
-			if (errorMsg.includes('not a git repository')) {
-				throw new Error('当前目录不是 Git 仓库，请先初始化');
-			}
-			
-			if (errorMsg.includes('did not match any files')) {
-				const fileList = failedFiles.slice(0, 5).map(f => `"${f}"`).join(', ');
-				throw new Error(`以下文件不存在或已被删除:\n${fileList}${failedFiles.length > 5 ? `\n... 还有 ${failedFiles.length - 5} 个文件` : ''}\n请刷新后重试`);
-			}
-			
-			throw new Error(`添加文件失败 (${failedFiles.length} 个):\n${errorMsg}\n失败文件: ${failedFiles.slice(0, 3).join(', ')}`);
-		}
-	}
-
-	/**
-	 * 重置暂存区（取消所有暂存）
-	 */
-	async resetStaged(): Promise<void> {
-		try {
-			await SafeExec.execGit(['reset'], this.vaultPath);
-		} catch (error) {
-			console.error('Git reset error:', error);
-			throw new Error('重置暂存区失败');
-		}
-	}
-
-	/**
-	 * 检查是否有远程仓库
-	 */
 	async hasRemote(): Promise<boolean> {
 		try {
-			const { stdout } = await SafeExec.execGit(['remote'], this.vaultPath);
+			const { stdout } = await this.run(['remote']);
 			return stdout.trim().length > 0;
-		} catch (error) {
+		} catch {
 			return false;
 		}
 	}
 
 	/**
-	 * 获取仓库状态摘要
+	 * 领先/落后远程的状态
 	 */
-	async getStatus(): Promise<{
-		isRepo: boolean;
-		hasRemote: boolean;
-		currentBranch: string;
-		hasChanges: boolean;
-		remoteUrl: string;
-	}> {
-		const isRepo = await this.isGitRepository();
-		if (!isRepo) {
-			return {
-				isRepo: false,
-				hasRemote: false,
-				currentBranch: '',
-				hasChanges: false,
-				remoteUrl: ''
-			};
-		}
-
-		const [hasRemote, currentBranch, hasChanges, remoteUrl] = await Promise.all([
-			this.hasRemote(),
-			this.getCurrentBranch(),
-			this.hasChanges(),
-			this.getRemoteUrl()
-		]);
-
-		return {
-			isRepo,
-			hasRemote,
-			currentBranch,
-			hasChanges,
-			remoteUrl
-		};
-	}
-
-	/**
-	 * 检测是否存在合并冲突
-	 */
-	async hasConflicts(): Promise<boolean> {
+	async getRemoteTrackingState(branch: string): Promise<RemoteTrackingState> {
+		const empty: RemoteTrackingState = { hasUpstream: false, ahead: 0, behind: 0 };
+		if (!SafeExec.isValidBranchName(branch)) return empty;
 		try {
-			// 使用 -z 参数避免编码问题
-			const { stdout } = await SafeExec.execGit(['status', '--porcelain', '-z'], this.vaultPath);
-			const entries = stdout.split('\0');
-			
-			for (const entry of entries) {
-				if (!entry || entry.length < 2) continue;
-				
-				const statusCode = entry.substring(0, 2);
-				
-				// UU = 双方修改, AA = 双方添加, DD = 双方删除
-				// AU/UA/DU/UD = 各种冲突组合
-				if (statusCode.includes('U') || 
-					statusCode === 'AA' || 
-					statusCode === 'DD') {
-					return true;
-				}
+			const { stdout } = await this.run(['rev-list', '--left-right', '--count', `HEAD...@{u}`]);
+			const parsed = parseAheadBehind(stdout);
+			return { hasUpstream: true, ahead: parsed.ahead, behind: parsed.behind };
+		} catch {
+			try {
+				const { stdout } = await this.run(['rev-list', '--left-right', '--count', `HEAD...origin/${branch}`]);
+				const parsed = parseAheadBehind(stdout);
+				return { hasUpstream: true, ahead: parsed.ahead, behind: parsed.behind };
+			} catch {
+				return empty;
 			}
-			return false;
-		} catch (error) {
-			console.error('Git conflict check error:', error);
-			return false;
 		}
 	}
 
-	/**
-	 * 获取冲突文件列表
-	 */
-	async getConflictedFiles(): Promise<Array<{ file: string; status: string }>> {
+	async getRecentCommits(count: number = 5): Promise<CommitEntry[]> {
+		const limit = count < 1 || count > 200 ? 5 : count;
 		try {
-			// 使用 -z 参数获取 null 分隔的输出，避免编码问题
-			const { stdout } = await SafeExec.execGit(['status', '--porcelain', '-z'], this.vaultPath);
-			const entries = stdout.split('\0');
-			const conflictedFiles: Array<{ file: string; status: string }> = [];
-			
-			const conflictStatusMap: { [key: string]: string } = {
-				'UU': '双方修改',
-				'AA': '双方添加',
-				'DD': '双方删除',
-				'AU': '本地添加/远程修改',
-				'UA': '本地修改/远程添加',
-				'DU': '本地删除/远程修改',
-				'UD': '本地修改/远程删除'
-			};
-			
-			for (let i = 0; i < entries.length; i++) {
-				const entry = entries[i];
-				if (!entry || entry.length < 3) continue;
-				
-				const statusCode = entry.substring(0, 2);
-				let file = entry.substring(2).trimStart();
-				
-				// 检查是否是冲突状态
-				if (statusCode.includes('U') || 
-					statusCode === 'AA' || 
-					statusCode === 'DD') {
-					conflictedFiles.push({
-						file: file,
-						status: conflictStatusMap[statusCode] || '冲突'
-					});
-				}
-			}
-			
-			return conflictedFiles;
-		} catch (error) {
-			console.error('Git get conflicted files error:', error);
+			const { stdout } = await this.run([
+				'log',
+				'--format=%h%x1f%an%x1f%ci%x1f%s',
+				'-n',
+				limit.toString(),
+			]);
+			return parseCommitLog(stdout);
+		} catch {
 			return [];
 		}
 	}
 
-	/**
-	 * 中止当前合并操作
-	 */
-	async abortMerge(): Promise<void> {
+	async getFileHistory(file: string, count: number = 30): Promise<CommitEntry[]> {
+		const limit = count < 1 || count > 200 ? 30 : count;
 		try {
-			await SafeExec.execGit(['merge', '--abort'], this.vaultPath);
-		} catch (error) {
-			console.error('Git abort merge error:', error);
-			throw new Error('中止合并失败');
+			const { stdout } = await this.run([
+				'log',
+				'--format=%h%x1f%an%x1f%ci%x1f%s',
+				'-n',
+				limit.toString(),
+				'--follow',
+				'--',
+				file,
+			]);
+			return parseCommitLog(stdout);
+		} catch {
+			return [];
 		}
 	}
 
+	async getPendingChanges(): Promise<PendingChange[]> {
+		const entries = await this.getStatusEntries();
+		const { statusKeyToText } = await import('./i18n');
+		return entries.map(entry => ({ ...entry, statusText: statusKeyToText(entry.statusKey) }));
+	}
+
 	/**
-	 * 解决单个文件的冲突
-	 * @param file 文件路径
-	 * @param resolution 解决策略: 'ours' (使用本地版本), 'theirs' (使用远程版本), 'manual' (标记为已手动解决)
+	 * 获取单个文件的差异文本
 	 */
+	async getFileDiff(file: string, entry?: StatusEntry): Promise<{ text: string; binary: boolean }> {
+		const MAX_DIFF = 200000;
+
+		const clamp = (text: string) => {
+			const truncated = text.length > MAX_DIFF ? text.slice(0, MAX_DIFF) : text;
+			return { text: truncated, binary: false };
+		};
+
+		const isUntracked = entry?.untracked ?? false;
+
+		if (isUntracked) {
+			try {
+				const { stdout } = await this.run(['diff', '--no-index', '--no-color', '--', '/dev/null', file]);
+				return clamp(stdout);
+			} catch (error: unknown) {
+				// git diff --no-index 在有差异时退出码为 1，此时 stdout 仍包含差异内容
+				const withOut = error as { stdout?: string };
+				if (withOut.stdout && withOut.stdout.length > 0) {
+					return clamp(withOut.stdout);
+				}
+				return { text: '', binary: false };
+			}
+		}
+
+		try {
+			const staged = await this.run(['diff', '--cached', '--no-color', '--', file]);
+			const worktree = await this.run(['diff', '--no-color', '--', file]);
+			const combined = [staged.stdout, worktree.stdout].filter(part => part.trim().length > 0).join('\n');
+
+			if (/Binary files|GIT binary patch/.test(combined)) {
+				return { text: combined, binary: true };
+			}
+			return clamp(combined);
+		} catch {
+			return { text: '', binary: false };
+		}
+	}
+
+	async getCommitDiff(hash: string): Promise<string> {
+		if (!/^[0-9a-f]{4,40}$/i.test(hash)) throw new Error('invalid hash');
+		const { stdout } = await this.run(['show', '--no-color', '--format=%h %s%n', hash]);
+		return stdout;
+	}
+
+	/**
+	 * 将文件还原到指定提交（先在调用方完成快照提交）
+	 */
+	async restoreFileFromCommit(file: string, hash: string): Promise<void> {
+		if (!/^[0-9a-f]{4,40}$/i.test(hash)) throw new Error('invalid hash');
+		await this.run(['checkout', hash, '--', file]);
+	}
+
+	/**
+	 * 读取冲突文件的本地版本与远程版本（供并排对比）
+	 */
+	async getConflictVersions(file: string): Promise<{ local: string; remote: string; working: string }> {
+		const readStage = async (stage: number): Promise<string> => {
+			try {
+				const { stdout } = await this.run(['show', `:${stage}:${file}`]);
+				return stdout;
+			} catch {
+				return '';
+			}
+		};
+
+		const [local, remote] = await Promise.all([readStage(2), readStage(3)]);
+
+		let working = '';
+		try {
+			const absolute = path.join(this.vaultPath, file);
+			working = fs.readFileSync(absolute, 'utf8');
+		} catch {
+			working = '';
+		}
+
+		return { local, remote, working };
+	}
+
+	/**
+	 * 放弃本地更改：已跟踪文件还原，未跟踪文件删除
+	 */
+	async discardChanges(entries: StatusEntry[]): Promise<void> {
+		const tracked = entries.filter(entry => !entry.untracked).map(entry => entry.path);
+		const untracked = entries.filter(entry => entry.untracked).map(entry => entry.path);
+
+		if (tracked.length > 0) {
+			await this.run(['checkout', '--', ...tracked]);
+		}
+		if (untracked.length > 0) {
+			await this.run(['clean', '-f', '--', ...untracked]);
+		}
+	}
+
+	async resetStaged(): Promise<void> {
+		try {
+			await this.run(['reset', '-q']);
+		} catch {
+			// 空仓库（无 HEAD）时 reset 无意义，忽略
+		}
+	}
+
+	async hasConflicts(): Promise<boolean> {
+		const entries = await this.getStatusEntries();
+		return entries.some(entry => entry.conflicted);
+	}
+
+	async getConflictedFiles(): Promise<Array<{ file: string; status: string; code: string }>> {
+		const entries = await this.getStatusEntries();
+		return extractConflicts(entries);
+	}
+
+	/**
+	 * 读取冲突文件内容，判断是否仍有冲突标记
+	 */
+	async findFilesWithConflictMarkers(files: string[]): Promise<string[]> {
+		const result: string[] = [];
+		for (const file of files) {
+			const absolute = path.join(this.vaultPath, file);
+			try {
+				const content = fs.readFileSync(absolute, 'utf8');
+				if (hasConflictMarkers(content)) result.push(file);
+			} catch {
+				// 文件可能已被删除（DD 冲突），跳过
+			}
+		}
+		return result;
+	}
+
+	async abortMerge(): Promise<void> {
+		try {
+			await this.run(['merge', '--abort']);
+		} catch {
+			try {
+				await this.run(['rebase', '--abort']);
+			} catch {
+				throw new Error(t('notice.mergeAbortFailed', { message: 'abort' }));
+			}
+		}
+	}
+
 	async resolveConflict(file: string, resolution: 'ours' | 'theirs' | 'manual'): Promise<void> {
 		try {
 			if (resolution === 'ours') {
-				await SafeExec.execGit(['checkout', '--ours', file], this.vaultPath);
-				await SafeExec.execGit(['add', file], this.vaultPath);
+				await this.run(['checkout', '--ours', '--', file]);
+				await this.run(['add', '--', file]);
 			} else if (resolution === 'theirs') {
-				await SafeExec.execGit(['checkout', '--theirs', file], this.vaultPath);
-				await SafeExec.execGit(['add', file], this.vaultPath);
+				await this.run(['checkout', '--theirs', '--', file]);
+				await this.run(['add', '--', file]);
 			} else {
-				await SafeExec.execGit(['add', file], this.vaultPath);
+				await this.run(['add', '--', file]);
 			}
-		} catch (error) {
-			console.error('Git resolve conflict error:', error);
-			throw new Error(`解决冲突失败: ${file}`);
+		} catch {
+			throw new Error(t('error.resolveFailed', { file }));
 		}
 	}
 
-	/**
-	 * 完成合并提交
-	 */
 	async completeMerge(message?: string): Promise<void> {
+		const commitMessage = message || `Merge: resolve conflicts ${new Date().toLocaleString()}`;
 		try {
-			const commitMessage = message || `Merge: 解决冲突 ${new Date().toLocaleString()}`;
-			await SafeExec.execGit(['commit', '-m', commitMessage], this.vaultPath);
-		} catch (error) {
-			console.error('Git complete merge error:', error);
-			throw new Error('完成合并提交失败');
+			await this.run(['commit', '-m', commitMessage, '--no-verify']);
+		} catch (error: unknown) {
+			const text = error instanceof Error ? error.message : '';
+			if (/nothing to commit|no changes added/i.test(text)) {
+				throw new Error(t('error.nothingToCommit'));
+			}
+			throw new Error(t('error.completeMergeFailed'));
 		}
 	}
 
-	/**
-	 * 检查是否处于合并状态
-	 */
 	async isInMergeState(): Promise<boolean> {
 		try {
-			const mergeHeadPath = path.join(this.gitPath, 'MERGE_HEAD');
-			return fs.existsSync(mergeHeadPath);
-		} catch (error) {
+			return fs.existsSync(path.join(this.gitPath, 'MERGE_HEAD'));
+		} catch {
 			return false;
 		}
 	}
 
-	/**
-	 * 检查是否处于 rebase 状态
-	 */
 	async isInRebaseState(): Promise<boolean> {
 		try {
-			const rebaseMergePath = path.join(this.gitPath, 'rebase-merge');
-			const rebaseApplyPath = path.join(this.gitPath, 'rebase-apply');
-			return fs.existsSync(rebaseMergePath) || fs.existsSync(rebaseApplyPath);
-		} catch (error) {
+			return (
+				fs.existsSync(path.join(this.gitPath, 'rebase-merge')) ||
+				fs.existsSync(path.join(this.gitPath, 'rebase-apply'))
+			);
+		} catch {
 			return false;
 		}
 	}
 
-	/**
-	 * 检查是否处于 cherry-pick 状态
-	 */
 	async isInCherryPickState(): Promise<boolean> {
 		try {
-			const cherryPickPath = path.join(this.gitPath, 'CHERRY_PICK_HEAD');
-			return fs.existsSync(cherryPickPath);
-		} catch (error) {
+			return fs.existsSync(path.join(this.gitPath, 'CHERRY_PICK_HEAD'));
+		} catch {
 			return false;
 		}
 	}
 
-	/**
-	 * 检查是否处于 detached HEAD 状态
-	 */
 	async isDetachedHead(): Promise<boolean> {
 		try {
-			const { stdout } = await SafeExec.execGit(['symbolic-ref', '-q', 'HEAD'], this.vaultPath);
+			await this.run(['symbolic-ref', '-q', 'HEAD']);
 			return false;
-		} catch (error) {
+		} catch {
 			return true;
 		}
 	}
 
-	/**
-	 * 获取 Git 仓库的特殊状态
-	 * 返回所有需要用户注意的特殊状态
-	 */
 	async getGitSpecialState(): Promise<{
 		isMerge: boolean;
 		isRebase: boolean;
@@ -921,34 +739,59 @@ export class GitManager {
 			this.isInRebaseState(),
 			this.isInCherryPickState(),
 			this.isDetachedHead(),
-			this.hasConflicts()
+			this.hasConflicts(),
 		]);
 
 		const messages: string[] = [];
-		
-		if (isDetached) {
-			messages.push('当前处于 detached HEAD 状态');
+		if (isDetached) messages.push(t('error.detachedHead'));
+		if (isRebase) messages.push('rebase');
+		if (isMerge) messages.push('merge');
+		if (isCherryPick) messages.push('cherry-pick');
+		if (hasConflicts) messages.push(t('error.mergeConflict'));
+
+		return { isMerge, isRebase, isCherryPick, isDetached, hasConflicts, message: messages.join('; ') };
+	}
+
+	/**
+	 * 找出超过阈值的待提交文件（用于 LFS 提示）
+	 */
+	async findLargeFiles(thresholdBytes: number): Promise<Array<{ file: string; size: number }>> {
+		const entries = await this.getStatusEntries();
+		const result: Array<{ file: string; size: number }> = [];
+		for (const entry of entries) {
+			if (entry.statusKey === 'deleted') continue;
+			const absolute = path.join(this.vaultPath, entry.path);
+			try {
+				const stat = fs.statSync(absolute);
+				if (stat.isFile() && stat.size > thresholdBytes) {
+					result.push({ file: entry.path, size: stat.size });
+				}
+			} catch {
+				// 文件不存在（删除）或不可读
+			}
 		}
-		if (isRebase) {
-			messages.push('正在进行 rebase 操作');
-		}
-		if (isMerge) {
-			messages.push('正在进行合并操作');
-		}
-		if (isCherryPick) {
-			messages.push('正在进行 cherry-pick 操作');
-		}
-		if (hasConflicts) {
-			messages.push('存在未解决的冲突');
+		return result;
+	}
+
+	async getStatus(): Promise<{
+		isRepo: boolean;
+		hasRemote: boolean;
+		currentBranch: string;
+		hasChanges: boolean;
+		remoteUrl: string;
+	}> {
+		const isRepo = await this.isGitRepository();
+		if (!isRepo) {
+			return { isRepo: false, hasRemote: false, currentBranch: '', hasChanges: false, remoteUrl: '' };
 		}
 
-		return {
-			isMerge,
-			isRebase,
-			isCherryPick,
-			isDetached,
-			hasConflicts,
-			message: messages.join('；')
-		};
+		const [hasRemote, currentBranch, hasChanges, remoteUrl] = await Promise.all([
+			this.hasRemote(),
+			this.getCurrentBranch(),
+			this.hasChanges(),
+			this.getRemoteUrl(),
+		]);
+
+		return { isRepo, hasRemote, currentBranch, hasChanges, remoteUrl };
 	}
 }

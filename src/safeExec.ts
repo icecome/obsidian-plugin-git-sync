@@ -1,310 +1,355 @@
-import { exec, spawn } from 'child_process';
-import { promisify } from 'util';
+import { execFile, spawn } from 'child_process';
 
-const execAsync = promisify(exec);
+export interface ExecResult {
+	stdout: string;
+	stderr: string;
+}
+
+export interface ProgressInfo {
+	percent: number;
+	current: number;
+	total: number;
+	speed: string;
+}
+
+export interface RunOptions {
+	cwd: string;
+	timeoutMs?: number;
+	env?: NodeJS.ProcessEnv;
+	input?: string;
+	onProgress?: (progress: ProgressInfo) => void;
+	token?: CancelToken;
+}
+
+export class CancelledError extends Error {
+	constructor(message = 'cancelled') {
+		super(message);
+		this.name = 'CancelledError';
+	}
+}
+
+/** 取消令牌：长任务可被用户中断 */
+export class CancelToken {
+	private cancelled = false;
+	private killer: (() => void) | null = null;
+
+	get isCancelled(): boolean {
+		return this.cancelled;
+	}
+
+	bind(kill: () => void): void {
+		this.killer = kill;
+		if (this.cancelled) kill();
+	}
+
+	unbind(): void {
+		this.killer = null;
+	}
+
+	cancel(): void {
+		if (this.cancelled) return;
+		this.cancelled = true;
+		if (this.killer) this.killer();
+	}
+}
+
+const MAX_BUFFER = 32 * 1024 * 1024;
 
 /**
- * 安全的命令执行工具类
- * 防止命令注入攻击
+ * 命令执行封装。
+ * 全部走 execFile / spawn 的参数数组形式，不经 shell，从机制上消除命令注入。
  */
 export class SafeExec {
-	/**
-	 * 转义 shell 参数中的特殊字符
-	 */
-	static escapeShellArg(arg: string): string {
-		// 转义反斜杠、双引号、反引号、美元符号
-		return arg.replace(/[\\"`$]/g, '\\$&');
-	}
-
-	/**
-	 * 验证 Git URL 格式
-	 */
+	/** 校验 Git URL：HTTPS / scp 风格 SSH / file:// / 本地绝对路径 */
 	static isValidGitUrl(url: string): boolean {
-		if (!url || url.trim().length === 0) {
+		if (!url) return false;
+		const value = url.trim();
+		if (value.length === 0) return false;
+		if (/[\u0000-\u0020\u007f]/.test(value)) return false;
+
+		const scpPattern = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+$/;
+		if (scpPattern.test(value)) return true;
+
+		// 本地绝对路径（Windows 盘符 / UNC / POSIX）与 file:// URL
+		const windowsPath = /^[A-Za-z]:[\\/][^<>|?*]*$/;
+		const uncPath = /^\\\\[^<>|?*]+$/;
+		const posixPath = /^\/[^<>|?*]*$/;
+		if (windowsPath.test(value) || uncPath.test(value) || posixPath.test(value)) return true;
+
+		try {
+			const parsed = new URL(value);
+			if (parsed.protocol === 'file:') return parsed.pathname.replace(/\//g, '').length > 0;
+			if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+			if (!parsed.hostname) return false;
+			if (parsed.pathname.replace(/\//g, '').length === 0) return false;
+			return true;
+		} catch {
 			return false;
 		}
-		
-		// 检查是否包含危险字符
-		const dangerousChars = /[;|&$()`<>]/;
-		if (dangerousChars.test(url)) {
-			return false;
-		}
-		
-		// 验证 HTTPS URL 格式
-		const httpsPattern = /^https:\/\/[a-zA-Z0-9.-]+(\/[a-zA-Z0-9._-]+)+\/?$/;
-		// 验证 SSH URL 格式
-		const sshPattern = /^git@[a-zA-Z0-9.-]+:[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\.git$/;
-		
-		return httpsPattern.test(url) || sshPattern.test(url);
 	}
 
-	/**
-	 * 验证分支名称
-	 */
+	/** 校验分支名：git 引用规则 + 拒绝 shell 元字符 */
 	static isValidBranchName(branch: string): boolean {
-		if (!branch || branch.trim().length === 0) {
-			return false;
-		}
-		
-		// Git 分支名规则
-		// 不能包含：~ ^ : ? * [ ] @ { } 空格 等
-		// 不能以 . 开头
-		// 不能包含 .. 
-		// 不能以 / 结尾
-		// 不能包含 .lock
-		const invalidPattern = /[\\~^:?*\[\]@{}\s]|^\.|\.\.|\/$|\.lock$/;
-		
-		if (invalidPattern.test(branch)) {
-			return false;
-		}
-		
-		// 长度限制（Git 建议小于 255）
-		if (branch.length > 255) {
-			return false;
-		}
-		
+		if (!branch) return false;
+		if (branch.length === 0 || branch.length > 255) return false;
+		if (/[\u0000-\u0020\u007f~^:?*[\\;|&$()`"'<>{}\s]/.test(branch)) return false;
+		if (branch.startsWith('-') || branch.startsWith('.') || branch.startsWith('/')) return false;
+		if (branch.endsWith('.') || branch.endsWith('/') || branch.endsWith('.lock')) return false;
+		if (branch.includes('..') || branch.includes('@{') || branch.includes('//')) return false;
+		if (branch.split('/').some(part => part.length === 0 || part.startsWith('.'))) return false;
 		return true;
 	}
 
-	/**
-	 * 验证提交信息
-	 */
+	/** 校验提交信息：参数数组已消除注入面，仅拦截控制字符与超长内容 */
 	static isValidCommitMessage(message: string): boolean {
-		if (!message || message.trim().length === 0) {
-			return false;
-		}
-		
-		// 检查是否包含危险字符
-		const dangerousChars = /[\x00-\x08\x0b\x0c\x0e-\x1f]/;
-		if (dangerousChars.test(message)) {
-			return false;
-		}
-		
-		// 长度限制（Git 建议标题小于 72 字符，总长度无硬性限制但建议合理）
-		if (message.length > 10000) {
-			return false;
-		}
-		
+		if (!message || message.trim().length === 0) return false;
+		if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(message)) return false;
+		if (message.length > 10000) return false;
 		return true;
 	}
 
-	/**
-	 * 验证邮箱格式
-	 */
 	static isValidEmail(email: string): boolean {
-		if (!email || email.trim().length === 0) {
-			return false;
-		}
-		
-		// 基本的邮箱格式验证
-		const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-		return emailPattern.test(email);
+		if (!email) return false;
+		return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
 	}
 
-	/**
-	 * 脱敏错误信息
-	 * 只脱敏敏感信息，保留有用的文件路径信息
-	 */
+	static isValidHost(host: string): boolean {
+		if (!host) return false;
+		return /^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host);
+	}
+
+	/** 校验提交哈希（短哈希 4-40 位十六进制） */
+	static isValidCommitHash(hash: string): boolean {
+		return /^[0-9a-f]{4,40}$/i.test(hash);
+	}
+
+	/** 错误信息脱敏 */
 	static sanitizeErrorMessage(message: string): string {
-		if (!message) {
-			return '未知错误';
-		}
-		
+		if (!message) return 'unknown';
 		return message
-			// 移除 Windows 绝对路径 (如 C:\Users\xxx\)
 			.replace(/[A-Za-z]:\\[^\s:]+\\/g, '[PATH]\\')
-			// 移除 Unix 绝对路径中的用户目录 (如 /home/username/ 或 /Users/username/)
-			.replace(/\/(home|Users)\/[^\/\s]+\//g, '/[USER]/')
-			// 移除 Token
-			.replace(/token[\s:=]+[^\s]+/gi, 'token [REDACTED]')
-			// 移除密码
-			.replace(/password[\s:=]+[^\s]+/gi, 'password [REDACTED]')
-			// 移除密钥
+			.replace(/\/(home|Users)\/[^/\s]+\//g, '/[USER]/')
+			.replace(/(token|password|passwd|secret)[\s:=]+[^\s]+/gi, '$1 [REDACTED]')
 			.replace(/private[_-]?key[\s:=]+[^\s]+/gi, 'private_key [REDACTED]')
-			// 移除 URL 中的凭据
-			.replace(/(https?:\/\/)[^@\s]+@/g, '$1[CREDENTIALS]@');
+			.replace(/(https?:\/\/)[^@\s]+@/g, '$1[CREDENTIALS]@')
+			.replace(/(ssh:\/\/)[^@\s]+@/g, '$1[CREDENTIALS]@');
 	}
 
-	/**
-	 * 安全执行 Git 命令（使用数组参数）
-	 * 默认超时 5 分钟，拉取/推送操作可设置更长超时
-	 */
-	static async execGit(
-		args: string[], 
-		cwd: string, 
-		timeoutMs: number = 300000
-	): Promise<{ stdout: string; stderr: string }> {
-		// 验证所有参数
-		for (const arg of args) {
-			if (typeof arg !== 'string') {
-				throw new Error('参数必须是字符串');
-			}
-		}
-		
-		// 构建安全的命令
-		const command = `git ${args.map(arg => `"${this.escapeShellArg(arg)}"`).join(' ')}`;
-		
-		try {
-			return await execAsync(command, { cwd, timeout: timeoutMs });
-		} catch (error: any) {
-			// 检查是否是超时错误
-			if (error.killed && error.signal === 'SIGTERM') {
-				throw new Error('命令执行超时，请检查网络连接或稍后重试');
-			}
-			// 脱敏错误信息
-			if (error.stderr) {
-				error.stderr = this.sanitizeErrorMessage(error.stderr);
-			}
-			if (error.message) {
-				error.message = this.sanitizeErrorMessage(error.message);
-			}
-			throw error;
-		}
+	static execGit(args: string[], cwd: string, timeoutMs = 300000, env?: NodeJS.ProcessEnv): Promise<ExecResult> {
+		return this.run('git', args, { cwd, timeoutMs, env });
 	}
 
-	/**
-	 * 安全执行通用命令（限制允许的命令）
-	 * 默认超时 5 分钟
-	 */
-	static async execSafe(
-		command: string, 
-		cwd: string, 
-		allowedCommands: string[] = [],
-		timeoutMs: number = 300000
-	): Promise<{ stdout: string; stderr: string }> {
-		// 提取命令名
-		const cmdName = command.trim().split(/\s+/)[0];
-		
-		// 检查是否在允许列表中
-		if (allowedCommands.length > 0 && !allowedCommands.includes(cmdName)) {
-			throw new Error('命令不在允许列表中');
-		}
-		
-		// 检查是否包含危险字符
-		const dangerousPatterns = /[;|&$()`<>]/;
-		if (dangerousPatterns.test(command)) {
-			throw new Error('命令包含非法字符');
-		}
-		
-		try {
-			return await execAsync(command, { cwd, timeout: timeoutMs });
-		} catch (error: any) {
-			// 检查是否是超时错误
-			if (error.killed && error.signal === 'SIGTERM') {
-				throw new Error('命令执行超时，请检查网络连接或稍后重试');
-			}
-			// 脱敏错误信息
-			if (error.stderr) {
-				error.stderr = this.sanitizeErrorMessage(error.stderr);
-			}
-			if (error.message) {
-				error.message = this.sanitizeErrorMessage(error.message);
-			}
-			throw error;
-		}
-	}
-
-	/**
-	 * 执行 Git 命令并实时获取进度输出
-	 * 用于拉取/推送等需要显示进度的操作
-	 */
-	static async execGitWithProgress(
+	static execGitWithInput(
 		args: string[],
 		cwd: string,
-		onProgress: (progress: { percent: number; current: number; total: number; speed: string }) => void,
-		timeoutMs: number = 600000
-	): Promise<void> {
-		// 验证所有参数
+		input: string,
+		timeoutMs = 15000,
+		env?: NodeJS.ProcessEnv
+	): Promise<ExecResult> {
+		return this.run('git', args, { cwd, timeoutMs, env, input });
+	}
+
+	static execGitWithProgress(args: string[], options: RunOptions): Promise<ExecResult> {
+		return this.run('git', args, options);
+	}
+
+	static execFile(command: string, args: string[], cwd: string, timeoutMs = 300000): Promise<ExecResult> {
+		return this.run(command, args, { cwd, timeoutMs });
+	}
+
+	private static run(command: string, args: string[], options: RunOptions): Promise<ExecResult> {
 		for (const arg of args) {
-			if (typeof arg !== 'string') {
-				throw new Error('参数必须是字符串');
-			}
+			if (typeof arg !== 'string') return Promise.reject(new Error('argument must be a string'));
 		}
+		const timeoutMs = options.timeoutMs ?? 300000;
+		if (options.onProgress) return this.runStreaming(command, args, options, timeoutMs);
+		return this.runBuffered(command, args, options, timeoutMs);
+	}
 
+	private static runBuffered(
+		command: string,
+		args: string[],
+		options: RunOptions,
+		timeoutMs: number
+	): Promise<ExecResult> {
 		return new Promise((resolve, reject) => {
-			const gitProcess = spawn('git', args, { cwd });
-			
-			let stderr = '';
-			let timeoutId: NodeJS.Timeout;
+			if (options.token?.isCancelled) {
+				reject(new CancelledError());
+				return;
+			}
 
-			// 设置超时
+			const child = execFile(
+				command,
+				args,
+				{
+					cwd: options.cwd,
+					timeout: timeoutMs > 0 ? timeoutMs : undefined,
+					maxBuffer: MAX_BUFFER,
+					env: options.env ? { ...process.env, ...options.env } : process.env,
+					windowsHide: true,
+				},
+				(error, stdout, stderr) => {
+					options.token?.unbind();
+
+					if (options.token?.isCancelled) {
+						reject(new CancelledError());
+						return;
+					}
+
+					if (error) {
+						const err = error as NodeJS.ErrnoException & { killed?: boolean };
+						if (err.killed) {
+							reject(new Error('timeout'));
+							return;
+						}
+						if (err.code === 'ENOENT') {
+							reject(new Error(`${command} not found`));
+							return;
+						}
+						const wrapped = new Error(this.sanitizeErrorMessage(stderr || err.message));
+						(wrapped as Error & { stderr?: string }).stderr = this.sanitizeErrorMessage(stderr || '');
+						(wrapped as Error & { stdout?: string }).stdout = stdout || '';
+						reject(wrapped);
+						return;
+					}
+
+					resolve({ stdout: stdout || '', stderr: stderr || '' });
+				}
+			);
+
+			if (options.input !== undefined && child.stdin) {
+				child.stdin.end(options.input);
+			}
+
+			options.token?.bind(() => {
+				child.kill('SIGTERM');
+			});
+		});
+	}
+
+	private static runStreaming(
+		command: string,
+		args: string[],
+		options: RunOptions,
+		timeoutMs: number
+	): Promise<ExecResult> {
+		return new Promise((resolve, reject) => {
+			if (options.token?.isCancelled) {
+				reject(new CancelledError());
+				return;
+			}
+
+			const child = spawn(command, args, {
+				cwd: options.cwd,
+				env: options.env ? { ...process.env, ...options.env } : process.env,
+				windowsHide: true,
+			});
+
+			let stdout = '';
+			let stderr = '';
+			let settled = false;
+			let timeoutId: NodeJS.Timeout | null = null;
+
+			const finish = (fn: () => void) => {
+				if (settled) return;
+				settled = true;
+				if (timeoutId) clearTimeout(timeoutId);
+				options.token?.unbind();
+				fn();
+			};
+
 			if (timeoutMs > 0) {
 				timeoutId = setTimeout(() => {
-					gitProcess.kill('SIGTERM');
-					reject(new Error('命令执行超时，请检查网络连接或稍后重试'));
+					child.kill('SIGTERM');
+					finish(() => reject(new Error('timeout')));
 				}, timeoutMs);
 			}
 
-			// 解析进度信息
-			// Git 进度格式: Receiving objects:  10% (902/8780), 3.26 MiB | 105.00 KiB/s
+			options.token?.bind(() => {
+				child.kill('SIGTERM');
+				finish(() => reject(new CancelledError()));
+			});
+
 			const parseProgress = (data: string) => {
-				const lines = data.split('\n');
-				for (const line of lines) {
-					// 匹配接收对象进度
-					const receiveMatch = line.match(/Receiving objects:\s+(\d+)%\s+\((\d+)\/(\d+)\)(?:,\s+([\d.]+\s+[KMGT]?iB\s*\|\s*[\d.]+\s+[KMGT]?iB\/s))?/);
-					if (receiveMatch) {
-						const [, percent, current, total, speed] = receiveMatch;
-						onProgress({
-							percent: parseInt(percent, 10),
-							current: parseInt(current, 10),
-							total: parseInt(total, 10),
-							speed: speed || ''
+				for (const line of data.split('\n')) {
+					const receive = line.match(
+						/Receiving objects:\s+(\d+)%\s+\((\d+)\/(\d+)\)(?:,\s+([\d.]+\s+[KMGT]?iB\s*\|\s*[\d.]+\s+[KMGT]?iB\/s))?/
+					);
+					if (receive) {
+						options.onProgress?.({
+							percent: parseInt(receive[1], 10),
+							current: parseInt(receive[2], 10),
+							total: parseInt(receive[3], 10),
+							speed: receive[4] || '',
 						});
 						continue;
 					}
-
-					// 匹配解析对象进度
-					const resolveMatch = line.match(/Resolving deltas:\s+(\d+)%\s+\((\d+)\/(\d+)\)/);
-					if (resolveMatch) {
-						const [, percent, current, total] = resolveMatch;
-						onProgress({
-							percent: parseInt(percent, 10),
-							current: parseInt(current, 10),
-							total: parseInt(total, 10),
-							speed: ''
+					const resolving = line.match(/Resolving deltas:\s+(\d+)%\s+\((\d+)\/(\d+)\)/);
+					if (resolving) {
+						options.onProgress?.({
+							percent: parseInt(resolving[1], 10),
+							current: parseInt(resolving[2], 10),
+							total: parseInt(resolving[3], 10),
+							speed: '',
 						});
 						continue;
 					}
-
-					// 匹配压缩对象进度
-					const compressMatch = line.match(/Compressing objects:\s+(\d+)%\s+\((\d+)\/(\d+)\)/);
-					if (compressMatch) {
-						const [, percent, current, total] = compressMatch;
-						onProgress({
-							percent: parseInt(percent, 10),
-							current: parseInt(current, 10),
-							total: parseInt(total, 10),
-							speed: ''
+					const compressing = line.match(/Compressing objects:\s+(\d+)%\s+\((\d+)\/(\d+)\)/);
+					if (compressing) {
+						options.onProgress?.({
+							percent: parseInt(compressing[1], 10),
+							current: parseInt(compressing[2], 10),
+							total: parseInt(compressing[3], 10),
+							speed: '',
+						});
+						continue;
+					}
+					const writing = line.match(/Writing objects:\s+(\d+)%\s+\((\d+)\/(\d+)\)/);
+					if (writing) {
+						options.onProgress?.({
+							percent: parseInt(writing[1], 10),
+							current: parseInt(writing[2], 10),
+							total: parseInt(writing[3], 10),
+							speed: '',
 						});
 					}
 				}
 			};
 
-			gitProcess.stderr.on('data', (data: Buffer) => {
-				const str = data.toString();
-				stderr += str;
-				parseProgress(str);
+			child.stdout?.on('data', (data: Buffer) => {
+				const text = data.toString();
+				stdout += text;
+				parseProgress(text);
 			});
 
-			gitProcess.stdout.on('data', (data: Buffer) => {
-				parseProgress(data.toString());
+			child.stderr?.on('data', (data: Buffer) => {
+				const text = data.toString();
+				stderr += text;
+				parseProgress(text);
 			});
 
-			gitProcess.on('close', (code) => {
-				if (timeoutId) clearTimeout(timeoutId);
-				
-				if (code === 0) {
-					resolve();
-				} else {
-					const errorMessage = this.sanitizeErrorMessage(stderr || `进程退出码: ${code}`);
-					reject(new Error(errorMessage));
-				}
+			child.on('error', (error: NodeJS.ErrnoException) => {
+				finish(() => {
+					if (error.code === 'ENOENT') reject(new Error(`${command} not found`));
+					else reject(error);
+				});
 			});
 
-			gitProcess.on('error', (error) => {
-				if (timeoutId) clearTimeout(timeoutId);
-				reject(error);
+			child.on('close', code => {
+				finish(() => {
+					if (code === 0) {
+						resolve({ stdout, stderr });
+						return;
+					}
+					const wrapped = new Error(this.sanitizeErrorMessage(stderr || `exit code ${code}`));
+					(wrapped as Error & { stderr?: string }).stderr = this.sanitizeErrorMessage(stderr);
+					reject(wrapped);
+				});
 			});
+
+			if (options.input !== undefined && child.stdin) {
+				child.stdin.end(options.input);
+			}
 		});
 	}
 }
