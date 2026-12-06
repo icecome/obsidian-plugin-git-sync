@@ -157,15 +157,60 @@ export class GitSyncSettingTab extends PluginSettingTab {
 					})
 				);
 
-			new Setting(containerEl)
+			const sshTestContainer = containerEl.createDiv();
+			sshTestContainer.style.marginTop = '8px';
+
+			new Setting(sshTestContainer)
 				.setName(t('auth.testSsh'))
 				.setDesc(t('auth.testSshDesc'))
 				.addButton(button =>
 					button.setButtonText(t('auth.testSshBtn')).onClick(async () => {
 						const host = this.plugin.authManager.detectGitHost(this.plugin.settings.gitRemoteUrl);
-						new Notice(t('auth.testingHost', { host }));
-						const ok = await this.plugin.authManager.testSSHConnection(host);
-						new Notice(ok ? t('auth.sshOk') : t('auth.sshFailed'));
+						button.setDisabled(true);
+						button.setButtonText(t('settings.testing'));
+
+						const previous = sshTestContainer.querySelector('.git-sync-ssh-result');
+						if (previous) previous.remove();
+
+						const result = await this.plugin.authManager.probeSsh(host);
+
+						const resultDiv = sshTestContainer.createDiv({
+							cls: 'git-sync-ssh-result connection-test-result',
+						});
+						resultDiv.classList.add(
+							result.success ? 'connection-test-success' : 'connection-test-failed'
+						);
+
+						resultDiv.createEl('h4', {
+							text: this.plugin.authManager.describeSshProbe(result, host),
+						});
+
+						const detailLines = [
+							result.keyFingerprint
+								? t('auth.keyFingerprint', { fp: result.keyFingerprint })
+								: '',
+							result.resolvedHost && result.resolvedHost !== host
+								? t('auth.resolvedHost', { host: result.resolvedHost })
+								: '',
+							result.output,
+						].filter(Boolean);
+
+						if (detailLines.length > 0) {
+							const pre = resultDiv.createEl('pre', { text: detailLines.join('\n\n') });
+							pre.style.whiteSpace = 'pre-wrap';
+							pre.style.fontSize = '0.8em';
+							pre.style.wordBreak = 'break-all';
+
+							const copyBtn = resultDiv.createEl('button', { text: t('modal.diagnosis.copy') });
+							copyBtn.style.marginTop = '8px';
+							copyBtn.onclick = async () => {
+								await navigator.clipboard.writeText(detailLines.join('\n\n'));
+								new Notice(t('common.copied'));
+							};
+						}
+
+						button.setDisabled(false);
+						button.setButtonText(t('auth.testSshBtn'));
 					})
 				);
 		})();
@@ -473,6 +518,16 @@ export class GitSyncSettingTab extends PluginSettingTab {
 		}
 
 		if (this.plugin.settings.authMethod === 'ssh' && this.plugin.settings.gitRemoteUrl.startsWith('https://')) {
+			// 协议与认证方式不匹配：拉取/推送仍走 HTTPS，SSH 密钥不会生效
+			const mismatch = containerEl.createDiv();
+			mismatch.style.padding = '10px';
+			mismatch.style.marginTop = '8px';
+			mismatch.style.borderRadius = '5px';
+			mismatch.style.backgroundColor = 'var(--background-modifier-warning)';
+			const mismatchText = mismatch.createEl('p', { text: t('settings.schemeMismatch') });
+			mismatchText.style.margin = '0';
+			mismatchText.style.whiteSpace = 'pre-wrap';
+
 			new Setting(containerEl)
 				.setName(t('settings.convertSsh'))
 				.setDesc(t('settings.convertSshDesc'))

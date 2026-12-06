@@ -92,7 +92,11 @@ test('isValidGitUrl: 拒绝注入载荷与畸形地址', () => {
 test('isValidHost / isValidEmail / isValidCommitHash', () => {
 	assert.equal(SafeExec.isValidHost('github.com'), true);
 	assert.equal(SafeExec.isValidHost('git.example.co.uk'), true);
+	// ~/.ssh/config 里的 Host 别名常用下划线，必须放行，否则别名无法用于连接测试
+	assert.equal(SafeExec.isValidHost('changan_icecome'), true);
+	assert.equal(SafeExec.isValidHost('my_alias'), true);
 	assert.equal(SafeExec.isValidHost('github.com; rm -rf'), false);
+	assert.equal(SafeExec.isValidHost('-bad'), false);
 	assert.equal(SafeExec.isValidHost(''), false);
 
 	assert.equal(SafeExec.isValidEmail('a@b.co'), true);

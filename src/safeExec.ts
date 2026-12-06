@@ -113,9 +113,13 @@ export class SafeExec {
 		return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
 	}
 
+	/**
+	 * 校验 SSH 目标：允许域名，也允许 ~/.ssh/config 里定义的别名
+	 * （别名常用下划线，如 changan_icecome）
+	 */
 	static isValidHost(host: string): boolean {
 		if (!host) return false;
-		return /^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host);
+		return /^[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_])?$/.test(host);
 	}
 
 	/** 校验提交哈希（短哈希 4-40 位十六进制） */

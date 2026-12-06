@@ -2,10 +2,19 @@ import { Platform } from 'obsidian';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import * as net from 'net';
 import * as crypto from 'crypto';
 import { SafeExec } from './safeExec';
 import { t } from './i18n';
+import {
+	detectRemoteScheme,
+	isLocalhostTarget,
+	classifySshFailure,
+	classifyRemoteFailure,
+	parseFingerprint,
+	isSshAuthSuccess,
+	SshFailureReason,
+	RemoteFailureReason,
+} from './sshDiagnostics';
 
 export type AuthMethod = 'ssh' | 'https' | 'token' | 'credential-helper';
 
@@ -29,6 +38,33 @@ export interface DiagnosisResult {
 	configKey?: string;
 	configValue?: string;
 	configOriginal?: string | null;
+}
+
+export interface SshProbeResult {
+	success: boolean;
+	reason: SshFailureReason;
+	/** ssh 原始输出，便于用户复制给平台或贴到工单 */
+	output: string;
+	/** 本次实际使用的私钥指纹 */
+	keyFingerprint?: string;
+	/** `ssh -G` 解析出的真实主机名（别名会被展开） */
+	resolvedHost?: string;
+	/** `ssh -G` 解析出的 IdentityFile */
+	configIdentityFile?: string;
+}
+
+export interface RemoteProbeResult {
+	success: boolean;
+	reason: RemoteFailureReason;
+	output: string;
+	/** 本次实际使用的私钥指纹 */
+	keyFingerprint?: string;
+}
+
+export interface RemoteTestResult {
+	success: boolean;
+	message: string;
+	details?: string;
 }
 
 export class AuthManager {
@@ -69,7 +105,7 @@ export class AuthManager {
 
 		if (this.sshKeyPath) {
 			const quoted = this.sshKeyPath.replace(/\\/g, '/');
-			env.GIT_SSH_COMMAND = `ssh -i "${quoted}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new`;
+			env.GIT_SSH_COMMAND = `ssh -i "${quoted}" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o PreferredAuthentications=publickey -o StrictHostKeyChecking=accept-new`;
 		}
 
 		return env;
@@ -189,24 +225,105 @@ export class AuthManager {
 		return keyName;
 	}
 
-	async testSSHConnection(host: string = 'github.com'): Promise<boolean> {
-		if (!SafeExec.isValidHost(host)) return false;
-		const args = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new'];
+	/**
+	 * 探测 SSH 连通性并给出结构化结果。
+	 *
+	 * 只跑 `ssh -T` 有两个盲区：
+	 * 1) 别名（~/.ssh/config 里的 Host）无法解析真实主机与生效密钥；
+	 * 2) 失败只有一行 "Permission denied"，用户不知道是密钥没授权、网络不通，
+	 *    还是选错了密钥。
+	 * 因此这里先用 `ssh -G` 解析实际生效配置，再执行 `ssh -T`，最后按输出分类。
+	 */
+	async probeSsh(host: string): Promise<SshProbeResult> {
+		if (!SafeExec.isValidHost(host)) {
+			return { success: false, reason: 'unknown', output: `invalid host: ${host}` };
+		}
+
+		const resolved = await this.resolveSshConfig(host);
+
+		const args = [
+			'-T',
+			'-o', 'BatchMode=yes',
+			'-o', 'ConnectTimeout=10',
+			'-o', 'NumberOfPasswordPrompts=0',
+			'-o', 'PreferredAuthentications=publickey',
+			'-o', 'StrictHostKeyChecking=accept-new',
+		];
 		if (this.sshKeyPath) {
 			args.push('-i', this.sshKeyPath, '-o', 'IdentitiesOnly=yes');
 		}
 		args.push(`git@${host}`);
 
+		let output = '';
+		let exitCode = 0;
 		try {
 			const { stdout, stderr } = await SafeExec.execFile('ssh', args, this.vaultPath, 30000);
-			const combined = `${stdout} ${stderr}`.toLowerCase();
-			return combined.includes('successfully authenticated') || combined.includes('hi ') || combined.includes('you\'ve successfully');
+			output = `${stdout}${stderr}`;
 		} catch (error: unknown) {
-			const withOut = error as { stdout?: string; stderr?: string; message?: string };
-			const combined = `${withOut.stdout ?? ''} ${withOut.stderr ?? ''} ${withOut.message ?? ''}`.toLowerCase();
-			// GitHub 认证成功时也返回退出码 1，需要按输出判定
-			if (combined.includes('successfully authenticated') || combined.includes('hi ')) return true;
-			return false;
+			const withOut = error as { stdout?: string; stderr?: string; message?: string; code?: number };
+			output = `${withOut.stdout ?? ''}${withOut.stderr ?? ''}${withOut.message ?? ''}`;
+			exitCode = typeof withOut.code === 'number' ? withOut.code : 1;
+		}
+
+		const fingerprint = this.sshKeyPath ? await this.getKeyFingerprint(this.sshKeyPath) : null;
+
+		// GitHub/GitLab 认证成功也会返回退出码 1，所以按输出判定，不按退出码
+		if (isSshAuthSuccess(output)) {
+			return {
+				success: true,
+				reason: 'ok',
+				output: output.trim(),
+				keyFingerprint: fingerprint ?? undefined,
+				resolvedHost: resolved.hostname,
+				configIdentityFile: resolved.identityFile,
+			};
+		}
+
+		// hosts 劫持 / 本地代理接管：域名被解析到本机，认证必然失败，
+	// 且 host key 会与本机 sshd 的键一致，容易误判成「密钥问题」
+	if (isLocalhostTarget(resolved.hostname)) {
+		return {
+			success: false,
+			reason: "localhost-redirect",
+			output: output.trim(),
+			keyFingerprint: fingerprint ?? undefined,
+			resolvedHost: resolved.hostname,
+			configIdentityFile: resolved.identityFile,
+		};
+	}
+
+	const reason = classifySshFailure(output);
+		void exitCode;
+
+		return {
+			success: false,
+			reason,
+			output: output.trim(),
+			keyFingerprint: fingerprint ?? undefined,
+			resolvedHost: resolved.hostname,
+			configIdentityFile: resolved.identityFile,
+		};
+	}
+
+	/** 解析 `ssh -G <host>`：拿到真实主机名与生效的 IdentityFile */
+	private async resolveSshConfig(host: string): Promise<{ hostname: string; identityFile: string }> {
+		try {
+			const { stdout } = await SafeExec.execFile('ssh', ['-G', host], this.vaultPath, 10000);
+			const hostname = (stdout.match(/^hostname\s+(.+)$/m)?.[1] ?? host).trim();
+			const identityFile = (stdout.match(/^identityfile\s+(.+)$/m)?.[1] ?? '').trim();
+			return { hostname, identityFile };
+		} catch {
+			return { hostname: host, identityFile: '' };
+		}
+	}
+
+	/** 取私钥指纹，用于和 Git 平台后台显示的指纹比对 */
+	async getKeyFingerprint(keyPath: string): Promise<string | null> {
+		try {
+			const { stdout } = await SafeExec.execFile('ssh-keygen', ['-lf', keyPath], this.vaultPath, 10000);
+			return parseFingerprint(stdout);
+		} catch {
+			return null;
 		}
 	}
 
@@ -306,79 +423,125 @@ export class AuthManager {
 	}
 
 	/**
-	 * 真实 TCP 连通性探测（替代 ping，结果可信）
+	 * 连接测试：以「能否真正访问仓库」为准，而不是只看 `ssh -T`。
+	 *
+	 * 只有 `ssh -T` 成功但仓库不可读时，用户会以为配置没问题；
+	 * 反过来，`ssh -T` 失败但别名/端口配置另有安排时也可能误报。
+	 * 因此：
+	 * 1) 用 `git ls-remote` 直接验证仓库访问（与真实拉取/推送同一条路径）；
+	 * 2) 失败时再跑 SSH 探测，拿到更具体的原因（密钥未授权/网络/指纹变化）。
 	 */
-	private async testTcpConnectivity(host: string, port: number, timeoutMs = 5000): Promise<boolean> {
-		return new Promise(resolve => {
-			const socket = new net.Socket();
-			let settled = false;
-			const done = (ok: boolean) => {
-				if (settled) return;
-				settled = true;
-				socket.destroy();
-				resolve(ok);
-			};
-			socket.setTimeout(timeoutMs);
-			socket.once('connect', () => done(true));
-			socket.once('timeout', () => done(false));
-			socket.once('error', () => done(false));
-			socket.connect(port, host);
-		});
-	}
-
-	async testConnection(remoteUrl: string, authMethod: AuthMethod): Promise<{
-		success: boolean;
-		message: string;
-		details?: string;
-	}> {
+	async testConnection(remoteUrl: string, authMethod: AuthMethod): Promise<RemoteTestResult> {
 		if (!remoteUrl || remoteUrl.trim() === '') {
 			return { success: false, message: t('settings.needUrl'), details: '' };
 		}
 
-		const host = this.extractHostFromUrl(remoteUrl);
-		const isSsh = authMethod === 'ssh' || remoteUrl.startsWith('git@') || remoteUrl.startsWith('ssh://');
-		const port = isSsh ? 22 : 443;
+		const scheme = detectRemoteScheme(remoteUrl);
+		const useSsh = authMethod === 'ssh' || scheme === 'ssh';
 
-		const reachable = await this.testTcpConnectivity(host, port);
-		if (!reachable) {
+		if (!useSsh) {
+			return this.testHTTPSGitConnection(remoteUrl);
+		}
+
+		const remote = await this.probeRemote(remoteUrl);
+		if (remote.success) {
+			// 认证方式为 SSH 但地址是 HTTPS 时，实际走的是 HTTPS 凭据，
+			// 结果里要说明这一点，否则用户会以为 SSH 密钥已验证
+			const mismatched = authMethod === 'ssh' && scheme === 'https';
 			return {
-				success: false,
-				message: `${host}:${port} unreachable`,
-				details: t('error.network'),
+				success: true,
+				message: t('auth.remoteOk', { url: remoteUrl }),
+				details: [
+					mismatched ? t('auth.schemeMismatchResult') : '',
+					remote.keyFingerprint ? t('auth.keyFingerprint', { fp: remote.keyFingerprint }) : '',
+				]
+					.filter(Boolean)
+					.join('\n\n'),
 			};
 		}
 
-		if (isSsh) {
-			return this.testSSHGitConnection(host);
-		}
-		return this.testHTTPSGitConnection(remoteUrl);
+		// 仓库访问失败：再探测一次 SSH，把「密钥未授权」和「网络不通」区分开
+		const host = this.extractHostFromUrl(remoteUrl);
+		const ssh = await this.probeSsh(host);
+		const message = this.describeSshProbe(ssh, host, remote.reason);
+		const details = [
+			ssh.keyFingerprint ? t('auth.keyFingerprint', { fp: ssh.keyFingerprint }) : '',
+			ssh.resolvedHost && ssh.resolvedHost !== host ? t('auth.resolvedHost', { host: ssh.resolvedHost }) : '',
+			remote.output,
+		]
+			.filter(Boolean)
+			.join('\n\n');
+
+		return { success: false, message, details };
 	}
 
-	private async testSSHGitConnection(host: string): Promise<{ success: boolean; message: string; details?: string }> {
-		const ok = await this.testSSHConnection(host);
-		if (ok) return { success: true, message: `SSH ${host} OK`, details: "" };
-		return { success: false, message: `SSH ${host} failed`, details: t("auth.sshFailed") };
-	}
-
-	private async testHTTPSGitConnection(remoteUrl: string): Promise<{ success: boolean; message: string; details?: string }> {
+	/** 用 `git ls-remote` 验证仓库级访问（与拉取/推送同一条路径） */
+	async probeRemote(remoteUrl: string): Promise<RemoteProbeResult> {
+		const fingerprint = this.sshKeyPath ? await this.getKeyFingerprint(this.sshKeyPath) : null;
 		try {
 			await SafeExec.execGit(['ls-remote', '--heads', remoteUrl], this.vaultPath, 30000, this.buildGitEnv());
-			return { success: true, message: "HTTPS OK", details: "" };
+			return {
+				success: true,
+				reason: 'unknown',
+				output: '',
+				keyFingerprint: fingerprint ?? undefined,
+			};
 		} catch (error: unknown) {
-			const output = error instanceof Error ? error.message : '';
-			if (/Authentication failed|403|401/i.test(output)) {
-				return { success: false, message: t('error.authFailed'), details: output };
-			}
-			if (/SSL certificate problem/i.test(output)) {
-				return { success: false, message: t('diag.ssl'), details: output };
-			}
-			if (/could not resolve host/i.test(output)) {
-				return { success: false, message: t('error.network'), details: output };
-			}
-			if (/404|not found/i.test(output)) {
-				return { success: false, message: t('error.repoNotFound'), details: output };
-			}
-			return { success: false, message: t('diag.unknown'), details: output };
+			const output = (error as { stderr?: string; message?: string }).stderr
+				?? (error instanceof Error ? error.message : String(error));
+			return {
+				success: false,
+				reason: classifyRemoteFailure(output),
+				output: output.trim(),
+				keyFingerprint: fingerprint ?? undefined,
+			};
+		}
+	}
+
+	/** 把 SSH 探测结果翻译成可执行建议（与设置页共用同一套文案） */
+	describeSshProbe(result: SshProbeResult, host: string, remoteReason?: RemoteFailureReason): string {
+		if (result.success) return t("auth.sshOk");
+		return this.describeSshFailure(result.reason, host, remoteReason);
+	}
+
+	/** 把 SSH 失败原因翻译成可执行建议（与设置页共用同一套文案） */
+	describeSshFailure(reason: SshFailureReason, host: string, remoteReason?: RemoteFailureReason): string {
+		if (remoteReason === "repo-not-found") return t("auth.failRepoNotFound", { host });
+		switch (reason) {
+			case "key-rejected":
+				return t("auth.failKeyRejected", { host });
+			case "host-unreachable":
+				return t("auth.failHostUnreachable", { host });
+			case "host-key-changed":
+				return t("auth.failHostKeyChanged", { host });
+			case "no-key":
+				return t("auth.failNoKey");
+			case "localhost-redirect":
+				return t("auth.failLocalhostRedirect", { host });
+			default:
+				return t("auth.sshFailed");
+		}
+	}
+
+	private async testHTTPSGitConnection(remoteUrl: string): Promise<RemoteTestResult> {
+		try {
+			await SafeExec.execGit(['ls-remote', '--heads', remoteUrl], this.vaultPath, 30000, this.buildGitEnv());
+			return { success: true, message: t('auth.remoteOk', { url: remoteUrl }), details: '' };
+		} catch (error: unknown) {
+			const output = (error as { stderr?: string; message?: string }).stderr
+				?? (error instanceof Error ? error.message : String(error));
+			const reason = classifyRemoteFailure(output);
+			const message =
+				reason === 'auth'
+					? t('error.authFailed')
+					: reason === 'repo-not-found'
+						? t('error.repoNotFound')
+						: reason === 'network'
+							? t('error.network')
+							: /SSL certificate problem/i.test(output)
+								? t('diag.ssl')
+								: t('diag.unknown');
+			return { success: false, message, details: output.trim() };
 		}
 	}
 

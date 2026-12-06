@@ -21,6 +21,7 @@ await build({
 		join(here, '..', 'src', 'statusParser.ts'),
 		join(here, '..', 'src', 'i18n.ts'),
 		join(here, '..', 'src', 'logger.ts'),
+		join(here, '..', 'src', 'sshDiagnostics.ts'),
 	],
 	outdir,
 	bundle: true,
