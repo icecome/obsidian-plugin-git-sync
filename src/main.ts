@@ -16,6 +16,7 @@ import { OperationLog, LogEntry } from './logger';
 import { setLocale, detectLocale, t } from './i18n';
 import { GitSyncStatusView, GIT_SYNC_VIEW_TYPE } from './statusView';
 import {
+	SyncModal,
 	CommitPreviewModal,
 	ConflictResolveModal,
 	GitUserConfigModal,
@@ -111,8 +112,9 @@ export default class GitSyncPlugin extends Plugin {
 
 		this.registerView(GIT_SYNC_VIEW_TYPE, leaf => new GitSyncStatusView(leaf, this));
 
-		this.addRibbonIcon('git-sync', t('command.openPanel'), () => {
-			void this.activatePanel();
+		// Ribbon 图标沿用旧版的弹窗入口：点空白处即可关闭，比侧边栏更轻
+		this.addRibbonIcon('git-sync', t('command.openSyncModal'), () => {
+			new SyncModal(this.app, this).open();
 		});
 
 		this.registerCommands();
@@ -162,6 +164,11 @@ export default class GitSyncPlugin extends Plugin {
 			id: 'git-init',
 			name: t('command.init'),
 			callback: () => void this.initRepository(),
+		});
+		this.addCommand({
+			id: 'git-sync-open-modal',
+			name: t('command.openSyncModal'),
+			callback: () => new SyncModal(this.app, this).open(),
 		});
 		this.addCommand({
 			id: 'git-sync-open-panel',

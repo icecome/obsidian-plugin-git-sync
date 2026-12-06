@@ -100,3 +100,29 @@
 	white-space: pre-wrap;
 	word-break: break-all;
 }
+
+/* ---------- 同步弹窗 ---------- */
+
+.git-sync-modal .git-sync-modal-action {
+	width: 100%;
+	margin-bottom: 8px;
+	text-align: center;
+}
+
+.git-sync-modal .git-sync-modal-status {
+	padding: 8px 10px;
+	border-radius: 5px;
+	background-color: var(--background-secondary);
+	font-size: 0.9em;
+}
+
+.git-sync-modal .git-sync-modal-status p {
+	margin: 4px 0;
+	word-break: break-all;
+}
+
+.git-sync-modal .git-sync-modal-footer {
+	display: flex;
+	gap: 8px;
+	margin-top: 12px;
+}

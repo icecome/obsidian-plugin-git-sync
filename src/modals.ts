@@ -8,6 +8,127 @@ import { t, statusKeyToText, conflictCodeToText } from './i18n';
 
 type StatusFilter = 'all' | 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked' | 'conflict';
 
+/**
+ * 同步入口弹窗：Ribbon 图标与命令的默认入口。
+ * 用弹窗而不是侧边栏，是为了保留「点空白处即关闭」的轻量交互；
+ * 需要常驻视图时再从弹窗里打开侧边栏面板。
+ */
+export class SyncModal extends Modal {
+	private plugin: GitSyncPlugin;
+	private statusEl: HTMLElement | null = null;
+
+	constructor(app: App, plugin: GitSyncPlugin) {
+		super(app);
+		this.plugin = plugin;
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass('git-sync-modal');
+		contentEl.createEl('h2', { text: t('modal.sync.title') });
+
+		const actions: Array<{ label: string; run: () => void }> = [
+			{ label: t('modal.sync.syncNow'), run: () => void this.plugin.syncNow() },
+			{ label: t('modal.sync.pull'), run: () => void this.plugin.pullChanges() },
+			{ label: t('modal.sync.push'), run: () => void this.plugin.pushChanges() },
+			{ label: t('modal.sync.init'), run: () => void this.plugin.initRepository() },
+		];
+
+		for (const action of actions) {
+			const button = contentEl.createEl('button', { text: action.label, cls: 'git-sync-modal-action' });
+			button.onclick = () => {
+				this.close();
+				action.run();
+			};
+		}
+
+		contentEl.createEl('hr');
+		contentEl.createEl('h3', { text: t('modal.sync.repoStatus') });
+
+		this.statusEl = contentEl.createDiv({ cls: 'git-sync-modal-status' });
+		void this.updateStatus();
+
+		const footer = contentEl.createDiv({ cls: 'git-sync-modal-footer' });
+
+		const refreshButton = footer.createEl('button', { text: t('modal.sync.refresh') });
+		refreshButton.onclick = () => void this.updateStatus();
+
+		const panelButton = footer.createEl('button', { text: t('modal.sync.openPanel') });
+		panelButton.onclick = () => {
+			this.close();
+			void this.plugin.activatePanel();
+		};
+
+		const hint = contentEl.createEl('p', { text: t('modal.sync.closeHint'), cls: 'git-sync-modal-hint' });
+		hint.style.margin = '10px 0 0';
+		hint.style.fontSize = '0.78em';
+		hint.style.color = 'var(--text-muted)';
+	}
+
+	private async updateStatus(): Promise<void> {
+		if (!this.statusEl) return;
+		this.statusEl.empty();
+
+		try {
+			const status = await this.plugin.gitManager.getStatus();
+			if (!status.isRepo) {
+				this.statusEl.createEl('p', { text: t('modal.sync.notRepo') });
+				return;
+			}
+
+			this.statusEl.createEl('p', {
+				text: t('modal.sync.branch', {
+					branch: status.currentBranch || t('modal.sync.branchUnset'),
+				}),
+			});
+			this.statusEl.createEl('p', {
+				text: status.hasRemote
+					? t('modal.sync.remote', { url: status.remoteUrl })
+					: t('modal.sync.remoteMissing'),
+			});
+			this.statusEl.createEl('p', {
+				text: t('modal.sync.uncommitted', {
+					value: status.hasChanges ? t('common.yes') : t('common.no'),
+				}),
+			});
+
+			if (status.hasChanges) {
+				const stats = await this.plugin.gitManager.getChangeStats();
+				this.statusEl.createEl('p', {
+					text: t('modal.sync.changesDetail', {
+						added: stats.added,
+						modified: stats.modified,
+						deleted: stats.deleted,
+					}),
+				});
+			}
+
+			const runtime = this.plugin.runtimeState;
+			if (runtime.hasUpstream) {
+				this.statusEl.createEl('p', {
+					text: t('status.aheadBehind', { ahead: runtime.ahead, behind: runtime.behind }),
+				});
+			}
+			this.statusEl.createEl('p', {
+				text: runtime.lastSyncAt
+					? t('status.lastSync', {
+							time: new Date(runtime.lastSyncAt).toLocaleString(),
+							result: runtime.lastSyncResult ?? '',
+						})
+					: t('status.lastSyncNever'),
+			});
+		} catch (error: unknown) {
+			const message = SafeExec.sanitizeErrorMessage(error instanceof Error ? error.message : '');
+			this.statusEl.createEl('p', { text: t('modal.sync.statusFailed', { message }) });
+		}
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
 /** 差异预览 */
 export class DiffModal extends Modal {
 	private title: string;
